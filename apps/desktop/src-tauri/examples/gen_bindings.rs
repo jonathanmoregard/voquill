@@ -44,7 +44,6 @@ fn main() {
         transcription_delete,
         transcription_update,
         transcription_audio_load,
-        purge_stale_transcription_audio,
         export_transcription,
         export_diagnostics,
         term_create,

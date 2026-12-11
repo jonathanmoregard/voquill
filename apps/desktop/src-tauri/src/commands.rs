@@ -257,8 +257,6 @@ pub struct UserPreferencesGetArgs {
     pub user_id: String,
 }
 
-const MAX_RETAINED_TRANSCRIPTION_AUDIO: usize = 20;
-
 #[derive(serde::Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct TranscriptionAudioData {
@@ -1451,61 +1449,6 @@ pub fn storage_upload_data(app: AppHandle, args: StorageUploadArgs) -> Result<()
 pub fn storage_get_download_url(app: AppHandle, path: String) -> Result<String, String> {
     let repo = StorageRepo::new(&app).map_err(|err| err.to_string())?;
     repo.get_download_url(&path).map_err(|err| err.to_string())
-}
-
-#[tauri::command]
-#[specta::specta]
-pub async fn purge_stale_transcription_audio(
-    app: AppHandle,
-    database: State<'_, crate::state::OptionKeyDatabase>,
-) -> Result<Vec<String>, String> {
-    let pool = database.pool();
-
-    let rows = sqlx::query(
-        "SELECT id, audio_path
-         FROM transcriptions
-         WHERE audio_path IS NOT NULL
-         ORDER BY timestamp DESC",
-    )
-    .fetch_all(&pool)
-    .await
-    .map_err(|err| err.to_string())?;
-
-    let stale_entries: Vec<(String, String)> = rows
-        .into_iter()
-        .skip(MAX_RETAINED_TRANSCRIPTION_AUDIO)
-        .map(|row| {
-            (
-                row.get::<String, _>("id"),
-                row.get::<String, _>("audio_path"),
-            )
-        })
-        .collect();
-
-    if stale_entries.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let purged_ids = delete_audio_entries(app.clone(), stale_entries).await?;
-
-    if purged_ids.is_empty() {
-        return Ok(purged_ids);
-    }
-
-    for id in &purged_ids {
-        sqlx::query(
-            "UPDATE transcriptions
-             SET audio_path = NULL,
-                 audio_duration_ms = NULL
-             WHERE id = ?1",
-        )
-        .bind(id)
-        .execute(&pool)
-        .await
-        .map_err(|err| err.to_string())?;
-    }
-
-    Ok(purged_ids)
 }
 
 #[tauri::command]
