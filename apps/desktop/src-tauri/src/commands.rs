@@ -1136,6 +1136,8 @@ pub async fn clear_local_data(
     app: AppHandle,
     database: State<'_, crate::state::OptionKeyDatabase>,
 ) -> Result<(), String> {
+    crate::system::audio_store::delete_all_audio(&app).map_err(|err| err.to_string())?;
+
     let pool = database.pool();
     let mut transaction = pool.begin().await.map_err(|err| err.to_string())?;
 
@@ -1159,8 +1161,6 @@ pub async fn clear_local_data(
     }
 
     transaction.commit().await.map_err(|err| err.to_string())?;
-
-    crate::system::audio_store::delete_all_audio(&app).map_err(|err| err.to_string())?;
 
     if let Err(err) = sqlx::query("VACUUM").execute(&pool).await {
         log::warn!("VACUUM failed after clearing local data: {err}");
