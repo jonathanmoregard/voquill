@@ -408,6 +408,23 @@ export class LocalTranscriptionSidecar extends BaseSidecar {
     this.readyModels.delete(model);
   }
 
+  async ensureModelReady(model: LocalWhisperModel): Promise<void> {
+    const existing = this.readyModels.get(model);
+    if (existing) {
+      return await existing;
+    }
+
+    const pending = this.ensureModelReadyInternal(model)
+      .then(() => undefined)
+      .catch((error) => {
+        this.readyModels.delete(model);
+        throw error;
+      });
+
+    this.readyModels.set(model, pending);
+    await pending;
+  }
+
   // --- Private helpers ---
 
   private async transcribeInternal(
@@ -468,23 +485,6 @@ export class LocalTranscriptionSidecar extends BaseSidecar {
     }
 
     return Float32Array.from(samples);
-  }
-
-  private async ensureModelReady(model: LocalWhisperModel): Promise<void> {
-    const existing = this.readyModels.get(model);
-    if (existing) {
-      return await existing;
-    }
-
-    const pending = this.ensureModelReadyInternal(model)
-      .then(() => undefined)
-      .catch((error) => {
-        this.readyModels.delete(model);
-        throw error;
-      });
-
-    this.readyModels.set(model, pending);
-    await pending;
   }
 
   private async ensureModelReadyInternal(
