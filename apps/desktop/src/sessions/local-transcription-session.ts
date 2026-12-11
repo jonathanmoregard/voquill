@@ -1,5 +1,11 @@
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
-import { transcribeAudio } from "../actions/transcribe.actions";
+import { dedup } from "@voquill/utilities";
+import {
+  TranscribeAudioMetadata,
+  TranscribeAudioResult,
+  transcribeAudio,
+} from "../actions/transcribe.actions";
+import { getLocalTranscriptionSidecarManager } from "../sidecars";
 import { getAppState } from "../store";
 import {
   StopRecordingResponse,
@@ -7,138 +13,203 @@ import {
   TranscriptionSessionResult,
 } from "../types/transcription-session.types";
 import {
-  getTranscriptionSidecarDeviceId,
+  detectSpeechProbabilities,
+  ensureFloat32Array,
+  findSegmentCut,
+  SEGMENT_MIN_MS,
+} from "../utils/audio.utils";
+import {
   isGpuPreferredTranscriptionDevice,
   normalizeLocalWhisperModel,
 } from "../utils/local-transcription.utils";
-import {
-  type LocalSidecarStreamingSession,
-  getLocalTranscriptionSidecarManager,
-} from "../sidecars";
 import { getLogger } from "../utils/log.utils";
-import {
-  buildLocalizedTranscriptionPrompt,
-  collectDictionaryEntries,
-} from "../utils/prompt.utils";
-import { mapDictationLanguageToWhisperLanguage } from "../utils/language.utils";
-import { loadMyEffectiveDictationLanguage } from "../utils/user.utils";
+import { BatchTranscriptionSession } from "./batch-transcription-session";
 
 type AudioChunkPayload = {
   samples: number[];
 };
 
-type LocalSessionContext = {
-  prompt: string;
-};
+const VAD_INTERVAL_MS = 1_000;
 
+/**
+ * Audio streamed in while the user holds the hotkey. Whenever no segment is
+ * being transcribed, the untranscribed audio is checked for a pause and the
+ * part before it is transcribed, so segment size adapts to how fast the
+ * machine transcribes and whisper never runs two jobs at once.
+ */
+class SegmentedRecording {
+  readonly segments: TranscribeAudioResult[] = [];
+  consumed = 0;
+  failed = false;
+  private recorded = new Float32Array(0);
+  private length = 0;
+  private analyzedLength = 0;
+  private stopped = false;
+  private work: Promise<void> | null = null;
+
+  constructor(readonly sampleRate: number) {}
+
+  append(samples: number[]): void {
+    if (this.stopped) {
+      return;
+    }
+
+    if (this.length + samples.length > this.recorded.length) {
+      const grown = new Float32Array(
+        Math.max(this.recorded.length * 2, this.length + samples.length),
+      );
+      grown.set(this.recorded.subarray(0, this.length));
+      this.recorded = grown;
+    }
+    this.recorded.set(samples, this.length);
+    this.length += samples.length;
+    this.pump();
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    await this.work;
+  }
+
+  transcribedAudioMatches(samples: Float32Array): boolean {
+    if (samples.length < this.consumed) {
+      return false;
+    }
+    for (let index = 0; index < this.consumed; index += 1) {
+      if (this.recorded[index] !== samples[index]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private pump(): void {
+    if (this.work || this.stopped || this.failed) {
+      return;
+    }
+
+    const toSamples = (ms: number) => (ms * this.sampleRate) / 1000;
+    if (
+      this.length - this.consumed < toSamples(SEGMENT_MIN_MS) ||
+      this.length - this.analyzedLength < toSamples(VAD_INTERVAL_MS)
+    ) {
+      return;
+    }
+
+    this.work = this.transcribeNextSegment()
+      .catch((error) => {
+        this.failed = true;
+        getLogger().warning(
+          `[local-session] background segment failed, will transcribe the whole clip (${error})`,
+        );
+      })
+      .finally(() => {
+        this.work = null;
+        this.pump();
+      });
+  }
+
+  private async transcribeNextSegment(): Promise<void> {
+    this.analyzedLength = this.length;
+    const pending = this.recorded.subarray(this.consumed, this.length);
+    const cut = findSegmentCut(
+      await detectSpeechProbabilities(pending, this.sampleRate),
+      this.sampleRate,
+    );
+    if (cut === null || this.stopped) {
+      return;
+    }
+
+    this.consumed += cut;
+    getLogger().info(
+      `[local-session] transcribing segment ${this.segments.length + 1} (${(cut / this.sampleRate).toFixed(1)}s) while recording`,
+    );
+    this.segments.push(
+      await transcribeAudio({
+        samples: pending.subarray(0, cut),
+        sampleRate: this.sampleRate,
+      }),
+    );
+  }
+}
+
+const joinSegments = (
+  results: TranscribeAudioResult[],
+  transcriptionDurationMs: number,
+): TranscriptionSessionResult => ({
+  rawTranscript: results
+    .map((result) => result.rawTranscript.trim())
+    .filter(Boolean)
+    .join(" "),
+  metadata: {
+    ...results.reduce<TranscribeAudioMetadata>(
+      (merged, result) => ({ ...merged, ...result.metadata }),
+      {},
+    ),
+    transcriptionDurationMs,
+  },
+  warnings: dedup(results.flatMap((result) => result.warnings)),
+});
+
+/**
+ * Transcribes pause-delimited segments while the user is still talking, so
+ * that on release only the audio after the last pause is left to transcribe.
+ * Anything short of that (no pause, a failed segment, a stream that does not
+ * match the recording) transcribes the whole clip at release instead, so the
+ * text is never assembled from partial results.
+ */
 export class LocalTranscriptionSession implements TranscriptionSession {
+  private recording: SegmentedRecording | null = null;
   private unlisten: UnlistenFn | null = null;
-  private session: LocalSidecarStreamingSession | null = null;
-  private context: LocalSessionContext | null = null;
-  private startupWarnings: string[] = [];
 
   async onRecordingStart(sampleRate: number): Promise<void> {
     this.cleanup();
-    this.startupWarnings = [];
+    this.prepareModel();
 
+    const recording = new SegmentedRecording(sampleRate);
+    this.recording = recording;
     try {
-      const state = getAppState();
-      const dictationLanguage = await loadMyEffectiveDictationLanguage(state);
-      const whisperLanguage =
-        mapDictationLanguageToWhisperLanguage(dictationLanguage);
-      const prompt = buildLocalizedTranscriptionPrompt({
-        entries: collectDictionaryEntries(state),
-        dictationLanguage,
-        state,
-      });
-
-      const settings = state.settings.aiTranscription;
-      const sidecarSession =
-        await getLocalTranscriptionSidecarManager().createStreamingSession({
-          model: normalizeLocalWhisperModel(settings.modelSize),
-          preferGpu: isGpuPreferredTranscriptionDevice(settings.device),
-          sampleRate,
-          language: whisperLanguage,
-          initialPrompt: prompt || undefined,
-          deviceId: getTranscriptionSidecarDeviceId(settings.device),
-        });
-
-      this.session = sidecarSession;
-      this.context = { prompt };
-      this.unlisten = await listen<AudioChunkPayload>(
-        "audio_chunk",
-        (event) => {
-          if (!this.session || !event.payload.samples.length) {
-            return;
-          }
-          this.session.writeAudioChunk(event.payload.samples);
-        },
+      this.unlisten = await listen<AudioChunkPayload>("audio_chunk", (event) =>
+        recording.append(event.payload.samples),
       );
     } catch (error) {
-      const message = this.toErrorMessage(error);
-      this.startupWarnings.push(
-        `Local streaming session unavailable, falling back to batch mode (${message})`,
-      );
       getLogger().warning(
-        `[local-stream-session] start failed, falling back (${message})`,
+        `[local-session] audio stream unavailable, transcribing at release only (${error})`,
       );
-      this.cleanup();
     }
   }
 
   async finalize(
     audio: StopRecordingResponse,
   ): Promise<TranscriptionSessionResult> {
-    const warnings = [...this.startupWarnings];
+    const releasedAt = performance.now();
+    const recording = this.recording;
+    this.cleanup();
+    await recording?.stop();
 
-    if (!this.session) {
-      getLogger().info(
-        `[local-stream-session] no streaming session, using batch fallback`,
-      );
-      return await this.finalizeWithBatchFallback(audio, warnings);
-    }
+    const samples = ensureFloat32Array(audio.samples ?? []);
+    const canUseSegments =
+      !!recording &&
+      !recording.failed &&
+      recording.segments.length > 0 &&
+      audio.sampleRate === recording.sampleRate &&
+      recording.transcribedAudioMatches(samples);
 
-    try {
-      getLogger().info(`[local-stream-session] finalizing streaming session`);
-      const output = await this.session.finalize();
-      getLogger().info(
-        `[local-stream-session] streaming finalize succeeded (${output.text.length} chars)`,
-      );
-      return {
-        rawTranscript: output.text.trim() || null,
-        metadata: {
-          modelSize: output.model,
-          inferenceDevice: output.inferenceDevice,
-          transcriptionMode: "local",
-          transcriptionPrompt: this.context?.prompt ?? null,
-          transcriptionDurationMs: Math.round(output.durationMs),
-        },
-        warnings,
-      };
-    } catch (error) {
-      const message = this.toErrorMessage(error);
-      const errorName = error instanceof Error ? error.name : typeof error;
-      warnings.push(
-        `Local streaming transcription failed, falling back to batch mode (${message})`,
-      );
-      getLogger().warning(
-        `[local-stream-session] finalize failed [${errorName}], falling back to batch (${message})`,
-      );
-      return await this.finalizeWithBatchFallback(audio, warnings);
-    } finally {
-      this.cleanup();
-    }
+    const result = canUseSegments
+      ? await this.transcribeTail(recording, samples, releasedAt, audio)
+      : await this.transcribeWholeClip(audio);
+
+    getLogger().info(
+      `[local-session] transcript ready ${Math.round(performance.now() - releasedAt)}ms after release (${canUseSegments ? recording.segments.length : 0} segments transcribed while recording)`,
+    );
+    return result;
   }
 
   cleanup(): void {
-    getLogger().info(
-      `[local-stream-session] cleanup (hasSession=${!!this.session}, hasUnlisten=${!!this.unlisten})`,
-    );
     this.unlisten?.();
     this.unlisten = null;
-    this.session?.cleanup();
-    this.session = null;
-    this.context = null;
+    void this.recording?.stop();
+    this.recording = null;
   }
 
   supportsStreaming(): boolean {
@@ -147,51 +218,46 @@ export class LocalTranscriptionSession implements TranscriptionSession {
 
   setInterimResultCallback(): void {}
 
-  private async finalizeWithBatchFallback(
+  private async transcribeTail(
+    recording: SegmentedRecording,
+    samples: Float32Array,
+    releasedAt: number,
     audio: StopRecordingResponse,
-    warnings: string[],
   ): Promise<TranscriptionSessionResult> {
-    const payloadSamples = Array.isArray(audio.samples)
-      ? audio.samples
-      : Array.from(audio.samples ?? []);
-    const rate = audio.sampleRate;
-
-    if (rate == null || rate <= 0 || payloadSamples.length === 0) {
-      getLogger().warning(
-        `[local-stream-session] batch fallback: skipping transcription (rate=${rate}, samples=${payloadSamples.length})`,
+    try {
+      const tail = await transcribeAudio({
+        samples: samples.subarray(recording.consumed),
+        sampleRate: recording.sampleRate,
+      });
+      return joinSegments(
+        [...recording.segments, tail],
+        Math.round(performance.now() - releasedAt),
       );
-      return {
-        rawTranscript: null,
-        metadata: {
-          transcriptionMode: "local",
-          transcriptionPrompt: this.context?.prompt ?? null,
-        },
-        warnings,
-      };
+    } catch (error) {
+      getLogger().warning(
+        `[local-session] tail transcription failed, transcribing the whole clip (${error})`,
+      );
+      return await this.transcribeWholeClip(audio);
     }
-
-    getLogger().info(
-      `[local-stream-session] batch fallback: transcribing ${payloadSamples.length} samples at ${rate}Hz`,
-    );
-    const result = await transcribeAudio({
-      samples: payloadSamples,
-      sampleRate: rate,
-    });
-    getLogger().info(
-      `[local-stream-session] batch fallback: transcription complete (${result.rawTranscript.length} chars)`,
-    );
-
-    return {
-      rawTranscript: result.rawTranscript,
-      metadata: result.metadata,
-      warnings: [...warnings, ...result.warnings],
-    };
   }
 
-  private toErrorMessage(error: unknown): string {
-    if (error instanceof Error) {
-      return error.message;
-    }
-    return String(error);
+  private async transcribeWholeClip(
+    audio: StopRecordingResponse,
+  ): Promise<TranscriptionSessionResult> {
+    return await new BatchTranscriptionSession().finalize(audio);
+  }
+
+  private prepareModel(): void {
+    const { modelSize, device } = getAppState().settings.aiTranscription;
+    getLocalTranscriptionSidecarManager()
+      .prepareModel({
+        model: normalizeLocalWhisperModel(modelSize),
+        preferGpu: isGpuPreferredTranscriptionDevice(device),
+      })
+      .catch((error) => {
+        getLogger().warning(
+          `[local-session] failed to prepare the local model (${error})`,
+        );
+      });
   }
 }
