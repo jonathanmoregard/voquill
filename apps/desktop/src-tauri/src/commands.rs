@@ -1133,6 +1133,7 @@ pub async fn tone_delete(
 #[tauri::command]
 #[specta::specta]
 pub async fn clear_local_data(
+    app: AppHandle,
     database: State<'_, crate::state::OptionKeyDatabase>,
 ) -> Result<(), String> {
     let pool = database.pool();
@@ -1158,6 +1159,8 @@ pub async fn clear_local_data(
     }
 
     transaction.commit().await.map_err(|err| err.to_string())?;
+
+    crate::system::audio_store::delete_all_audio(&app).map_err(|err| err.to_string())?;
 
     if let Err(err) = sqlx::query("VACUUM").execute(&pool).await {
         log::warn!("VACUUM failed after clearing local data: {err}");

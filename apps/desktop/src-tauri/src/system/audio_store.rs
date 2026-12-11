@@ -27,14 +27,30 @@ fn sanitize_id(id: &str) -> String {
     sanitized
 }
 
-pub fn audio_dir(app: &tauri::AppHandle) -> io::Result<PathBuf> {
+fn audio_dir_path(app: &tauri::AppHandle) -> io::Result<PathBuf> {
     let mut path = app
         .path()
         .app_data_dir()
         .map_err(|err| io::Error::other(err.to_string()))?;
     path.push(AUDIO_DIR_NAME);
+    Ok(path)
+}
+
+pub fn audio_dir(app: &tauri::AppHandle) -> io::Result<PathBuf> {
+    let path = audio_dir_path(app)?;
     fs::create_dir_all(&path)?;
     Ok(path)
+}
+
+pub fn delete_all_audio(app: &tauri::AppHandle) -> io::Result<()> {
+    remove_dir_if_present(&audio_dir_path(app)?)
+}
+
+fn remove_dir_if_present(dir: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(dir) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 pub fn audio_path_for(app: &tauri::AppHandle, transcription_id: &str) -> io::Result<PathBuf> {
@@ -259,4 +275,21 @@ pub fn load_audio_samples(path: &Path) -> io::Result<(Vec<f32>, u32)> {
     }
 
     Ok((samples, spec.sample_rate))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_dir_if_present_deletes_saved_clips_and_tolerates_absence() {
+        let dir = std::env::temp_dir().join(format!("voquill-audio-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("clip.wav"), b"RIFF").unwrap();
+
+        remove_dir_if_present(&dir).unwrap();
+        assert!(!dir.exists());
+
+        remove_dir_if_present(&dir).unwrap();
+    }
 }
