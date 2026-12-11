@@ -13,13 +13,17 @@ vi.mock("./user.utils", () => ({ getMyUser: () => null }));
 import {
   appendTrailingSilence,
   assessSpeech,
+  findSegmentCut,
   hasNoSignal,
   measureSpeech,
   NORMALIZATION_MAX_GAIN,
   NORMALIZATION_TARGET_PEAK,
   peakNormalizeForTranscription,
   resampleAudio,
+  SEGMENT_MIN_MS,
+  SEGMENT_PAUSE_MS,
   TRAILING_SILENCE_MS,
+  VAD_FRAME_SAMPLES,
   VAD_MIN_SPEECH_FRAMES,
   VAD_SAMPLE_RATE,
   VAD_SPEECH_PROBABILITY,
@@ -217,6 +221,84 @@ describe("measureSpeech", () => {
 
     await expect(measureSpeech(sine(0.01, 16_000, 1), 16_000)).rejects.toBe(
       "VAD model missing",
+    );
+  });
+});
+
+describe("findSegmentCut", () => {
+  const FRAME_MS = (VAD_FRAME_SAMPLES / VAD_SAMPLE_RATE) * 1000;
+  const PAUSE_FRAMES = Math.ceil(SEGMENT_PAUSE_MS / FRAME_MS);
+  const MIN_FRAMES = Math.ceil(SEGMENT_MIN_MS / FRAME_MS);
+  const speech = (count: number) => Array.from({ length: count }, () => 0.9);
+  const silence = (count: number) => Array.from({ length: count }, () => 0.05);
+  const atFrame = (frame: number) => frame * VAD_FRAME_SAMPLES;
+
+  it("cuts halfway into the first pause once the segment is long enough", () => {
+    const probabilities = [
+      ...speech(MIN_FRAMES),
+      ...silence(PAUSE_FRAMES),
+      ...speech(10),
+    ];
+
+    expect(findSegmentCut(probabilities, VAD_SAMPLE_RATE)).toBe(
+      atFrame(MIN_FRAMES + Math.floor(PAUSE_FRAMES / 2)),
+    );
+  });
+
+  it("does not cut at a pause one frame shorter than the pause threshold", () => {
+    const probabilities = [
+      ...speech(MIN_FRAMES),
+      ...silence(PAUSE_FRAMES - 1),
+      ...speech(MIN_FRAMES),
+    ];
+
+    expect(findSegmentCut(probabilities, VAD_SAMPLE_RATE)).toBeNull();
+  });
+
+  it("does not cut while speech continues", () => {
+    expect(findSegmentCut(speech(MIN_FRAMES * 4), VAD_SAMPLE_RATE)).toBeNull();
+  });
+
+  it("skips a pause that would leave the segment too short and cuts at the next", () => {
+    const probabilities = [
+      ...speech(10),
+      ...silence(PAUSE_FRAMES * 2),
+      ...speech(MIN_FRAMES),
+      ...silence(PAUSE_FRAMES),
+    ];
+    const secondPauseStart = 10 + PAUSE_FRAMES * 2 + MIN_FRAMES;
+
+    expect(findSegmentCut(probabilities, VAD_SAMPLE_RATE)).toBe(
+      atFrame(secondPauseStart + Math.floor(PAUSE_FRAMES / 2)),
+    );
+  });
+
+  it("places the cut independently of how far the pause has run", () => {
+    const pauseSoFar = [...speech(MIN_FRAMES), ...silence(PAUSE_FRAMES)];
+    const longerPause = [...speech(MIN_FRAMES), ...silence(PAUSE_FRAMES * 5)];
+
+    expect(findSegmentCut(longerPause, VAD_SAMPLE_RATE)).toBe(
+      findSegmentCut(pauseSoFar, VAD_SAMPLE_RATE),
+    );
+  });
+
+  it("treats frames at the speech probability as speech", () => {
+    const probabilities = [
+      ...speech(MIN_FRAMES),
+      ...silence(PAUSE_FRAMES - 1),
+      VAD_SPEECH_PROBABILITY,
+      ...silence(PAUSE_FRAMES - 1),
+    ];
+
+    expect(findSegmentCut(probabilities, VAD_SAMPLE_RATE)).toBeNull();
+  });
+
+  it("returns the cut as a sample offset at the recorded rate", () => {
+    const probabilities = [...speech(MIN_FRAMES), ...silence(PAUSE_FRAMES)];
+    const cutFrame = MIN_FRAMES + Math.floor(PAUSE_FRAMES / 2);
+
+    expect(findSegmentCut(probabilities, 48_000)).toBe(
+      cutFrame * VAD_FRAME_SAMPLES * 3,
     );
   });
 });

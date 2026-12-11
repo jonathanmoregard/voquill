@@ -130,16 +130,64 @@ export const assessSpeech = (probabilities: number[]): SpeechMeasurement => {
   };
 };
 
+/** Silero VAD scores one frame per 512 samples at 16 kHz (32 ms). */
+export const VAD_FRAME_SAMPLES = 512;
+
 /**
- * Transcription models have no "silence" output class: handed a clip with no
- * speech they emit their highest-prior continuation, often the glossary
- * prompt itself. Not calling the model is the only reliable fix.
+ * Silence a pause needs before a recording is split there. Gaps between words
+ * inside a phrase stay well below this; sentence ends and breaths exceed it.
+ * Every split risks a spurious sentence break in the text, and transcribing
+ * while recording only needs a split every few seconds, so the threshold sits
+ * at the conservative end.
  */
-export const measureSpeech = async (
+export const SEGMENT_PAUSE_MS = 500;
+
+/**
+ * Shortest segment split off a recording. Whisper runs a full 30 s window per
+ * call and loses accuracy without context, so tiny segments cost more than
+ * they save.
+ */
+export const SEGMENT_MIN_MS = 3_000;
+
+const msToVadFrames = (ms: number): number =>
+  Math.ceil((ms * VAD_SAMPLE_RATE) / 1000 / VAD_FRAME_SAMPLES);
+
+/**
+ * Sample offset (at `sampleRate`) where a recording can be split: halfway into
+ * the first pause of SEGMENT_PAUSE_MS that leaves at least SEGMENT_MIN_MS
+ * before it. The offset depends only on where the pause starts, so it stays
+ * the same however much more of the pause is analysed later.
+ */
+export const findSegmentCut = (
+  probabilities: number[],
+  sampleRate: number,
+): number | null => {
+  const pauseFrames = msToVadFrames(SEGMENT_PAUSE_MS);
+  const minFrames = msToVadFrames(SEGMENT_MIN_MS);
+  let pauseStart = 0;
+
+  for (let frame = 0; frame < probabilities.length; frame += 1) {
+    if ((probabilities[frame] ?? 0) >= VAD_SPEECH_PROBABILITY) {
+      pauseStart = frame + 1;
+      continue;
+    }
+
+    const cutFrame = pauseStart + Math.floor(pauseFrames / 2);
+    if (frame + 1 - pauseStart === pauseFrames && cutFrame >= minFrames) {
+      return Math.round(
+        (cutFrame * VAD_FRAME_SAMPLES * sampleRate) / VAD_SAMPLE_RATE,
+      );
+    }
+  }
+
+  return null;
+};
+
+export const detectSpeechProbabilities = async (
   samples: AudioSamples,
   sampleRate: number,
-): Promise<SpeechMeasurement> => {
-  const probabilities = await invoke<number[]>("detect_speech_probabilities", {
+): Promise<number[]> =>
+  await invoke<number[]>("detect_speech_probabilities", {
     samples: Array.from(
       resampleAudio(
         ensureFloat32Array(samples ?? []),
@@ -148,8 +196,17 @@ export const measureSpeech = async (
       ),
     ),
   });
-  return assessSpeech(probabilities);
-};
+
+/**
+ * Transcription models have no "silence" output class: handed a clip with no
+ * speech they emit their highest-prior continuation, often the glossary
+ * prompt itself. Not calling the model is the only reliable fix.
+ */
+export const measureSpeech = async (
+  samples: AudioSamples,
+  sampleRate: number,
+): Promise<SpeechMeasurement> =>
+  assessSpeech(await detectSpeechProbabilities(samples, sampleRate));
 
 /**
  * Trailing silence appended to a clip before transcription so speech that
