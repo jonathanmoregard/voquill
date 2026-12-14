@@ -40,6 +40,7 @@ const createStrategy = () => ({
 type Attempt = {
   session: ReturnType<typeof createSession>;
   strategy: ReturnType<typeof createStrategy>;
+  onRecorderStarted: Mock<() => void>;
   sessionRef: { current: TranscriptionSession | null };
 };
 
@@ -52,17 +53,29 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 const press = (
   sessionRef: Attempt["sessionRef"] = { current: null },
-): Attempt & { started: Promise<number | null> } => {
-  const session = createSession();
-  const strategy = createStrategy();
-  sessionRef.current = session;
+  prepare: (attempt: Attempt) => void = () => {},
+): Attempt & { started: Promise<void> } => {
+  const attempt: Attempt = {
+    session: createSession(),
+    strategy: createStrategy(),
+    onRecorderStarted: vi.fn(),
+    sessionRef,
+  };
+  prepare(attempt);
+  sessionRef.current = attempt.session;
   const started = startRecordingAttempt({
-    session,
-    strategy: strategy as unknown as BaseStrategy,
+    session: attempt.session,
+    strategy: attempt.strategy as unknown as BaseStrategy,
     preferredMicrophone: null,
     sessionRef,
+    onRecorderStarted: attempt.onRecorderStarted,
   });
-  return { session, strategy, sessionRef, started };
+  return { ...attempt, started };
+};
+
+const cancel = (sessionRef: Attempt["sessionRef"]) => {
+  sessionRef.current = null;
+  return stopRecorder();
 };
 
 describe("startRecordingAttempt", () => {
@@ -71,14 +84,22 @@ describe("startRecordingAttempt", () => {
     invokeMock.mockResolvedValue({ sampleRate: SAMPLE_RATE });
   });
 
-  it("subscribes the session before it starts the recorder", async () => {
-    const { session, started } = press();
+  it("subscribes the session, starts the recorder, then initialises the session", async () => {
+    const { session, strategy, onRecorderStarted, started } = press();
 
-    expect(await started).toBe(SAMPLE_RATE);
+    await started;
     expect(commands()).toEqual(["start_recording"]);
+    expect(strategy.setPhase).toHaveBeenCalledWith("recording");
     expect(
       session.onBeforeRecordingStart.mock.invocationCallOrder[0],
     ).toBeLessThan(invokeOrder("start_recording"));
+    expect(onRecorderStarted.mock.invocationCallOrder[0]).toBeGreaterThan(
+      invokeOrder("start_recording"),
+    );
+    expect(session.onRecordingStart).toHaveBeenCalledWith(SAMPLE_RATE);
+    expect(
+      session.onRecordingStart.mock.invocationCallOrder[0],
+    ).toBeGreaterThan(onRecorderStarted.mock.invocationCallOrder[0]!);
     expect(session.cleanup).not.toHaveBeenCalled();
   });
 
@@ -95,13 +116,12 @@ describe("startRecordingAttempt", () => {
       stageOf(cancelled).mockReturnValueOnce(pending.promise);
 
       await vi.waitFor(() => expect(stageOf(cancelled)).toHaveBeenCalled());
-      sessionRef.current = null;
-      const stopped = stopRecorder();
+      const stopped = cancel(sessionRef);
       await settle();
 
       expect(commands()).not.toContain("stop_recording");
       pending.resolve({ sampleRate: SAMPLE_RATE });
-      expect(await cancelled.started).toBeNull();
+      await cancelled.started;
       await stopped;
       expect(commands()).toEqual(["start_recording", "stop_recording"]);
       expect(
@@ -109,8 +129,31 @@ describe("startRecordingAttempt", () => {
       ).toBeGreaterThan(
         cancelled.session.onBeforeRecordingStart.mock.invocationCallOrder[0]!,
       );
+      expect(cancelled.onRecorderStarted).not.toHaveBeenCalled();
+      expect(cancelled.session.onRecordingStart).not.toHaveBeenCalled();
     },
   );
+
+  it("unsubscribes a session cancelled while it connects once the connection lands", async () => {
+    const connecting = deferred();
+    const sessionRef: Attempt["sessionRef"] = { current: null };
+    const cancelled = press(sessionRef, ({ session }) =>
+      session.onRecordingStart.mockReturnValueOnce(connecting.promise),
+    );
+
+    await vi.waitFor(() =>
+      expect(cancelled.session.onRecordingStart).toHaveBeenCalledWith(
+        SAMPLE_RATE,
+      ),
+    );
+    await cancel(sessionRef);
+    expect(commands()).toEqual(["start_recording", "stop_recording"]);
+    expect(cancelled.session.cleanup).not.toHaveBeenCalled();
+
+    connecting.resolve();
+    await cancelled.started;
+    expect(cancelled.session.cleanup).toHaveBeenCalled();
+  });
 
   it("stops a cancelled attempt's recorder before a re-press starts its own", async () => {
     const firstStart = deferred<{ sampleRate: number }>();
@@ -119,16 +162,15 @@ describe("startRecordingAttempt", () => {
 
     const first = press(sessionRef);
     await vi.waitFor(() => expect(commands()).toEqual(["start_recording"]));
-    sessionRef.current = null;
-    const stopped = stopRecorder();
+    const stopped = cancel(sessionRef);
     const second = press(sessionRef);
     await settle();
 
     expect(commands()).toEqual(["start_recording"]);
     firstStart.resolve({ sampleRate: SAMPLE_RATE });
 
-    expect(await first.started).toBeNull();
-    expect(await second.started).toBe(SAMPLE_RATE);
+    await first.started;
+    await second.started;
     await stopped;
     expect(commands()).toEqual([
       "start_recording",
@@ -139,7 +181,9 @@ describe("startRecordingAttempt", () => {
       second.session.onBeforeRecordingStart.mock.invocationCallOrder[0],
     ).toBeGreaterThan(invokeOrder("stop_recording"));
     expect(first.session.cleanup).toHaveBeenCalled();
+    expect(first.session.onRecordingStart).not.toHaveBeenCalled();
     expect(second.session.cleanup).not.toHaveBeenCalled();
+    expect(second.session.onRecordingStart).toHaveBeenCalledWith(SAMPLE_RATE);
   });
 
   it("leaves the newer attempt's session alone when replaced during its start", async () => {
@@ -153,30 +197,57 @@ describe("startRecordingAttempt", () => {
     sessionRef.current = successor;
     starting.resolve({ sampleRate: SAMPLE_RATE });
 
-    expect(await replaced.started).toBeNull();
+    await replaced.started;
     expect(replaced.session.cleanup).toHaveBeenCalled();
+    expect(replaced.session.onRecordingStart).not.toHaveBeenCalled();
     expect(successor.cleanup).not.toHaveBeenCalled();
     expect(successor.onBeforeRecordingStart).not.toHaveBeenCalled();
   });
 
-  it("does not fail a newer attempt when its own start fails after being replaced", async () => {
-    const starting = deferred<{ sampleRate: number }>();
-    invokeMock.mockReturnValueOnce(starting.promise);
-    const sessionRef: Attempt["sessionRef"] = { current: null };
+  it.each<[string, (attempt: Attempt) => Mock]>([
+    ["the recorder starts", () => invokeMock],
+    ["the overlay switches to recording", ({ strategy }) => strategy.setPhase],
+    ["the session initialises", ({ session }) => session.onRecordingStart],
+  ])(
+    "leaves a re-press alone when the cancelled attempt fails late while %s",
+    async (_stage, stageOf) => {
+      const failing = deferred<never>();
+      const sessionRef: Attempt["sessionRef"] = { current: null };
+      const cancelled = press(sessionRef, (attempt) =>
+        stageOf(attempt).mockReturnValueOnce(failing.promise),
+      );
 
-    const replaced = press(sessionRef);
-    await vi.waitFor(() => expect(commands()).toHaveLength(1));
-    sessionRef.current = createSession();
-    starting.reject(new Error("device busy"));
+      await vi.waitFor(() => expect(stageOf(cancelled)).toHaveBeenCalled());
+      const stopped = cancel(sessionRef);
+      const successor = press(sessionRef);
+      failing.reject(new Error("late failure"));
 
-    expect(await replaced.started).toBeNull();
-  });
+      await expect(cancelled.started).resolves.toBeUndefined();
+      await successor.started;
+      await stopped;
+      expect(cancelled.session.cleanup).toHaveBeenCalled();
+      expect(successor.session.cleanup).not.toHaveBeenCalled();
+      expect(successor.session.onRecordingStart).toHaveBeenCalledWith(
+        SAMPLE_RATE,
+      );
+    },
+  );
 
-  it("fails while it still owns the recorder, and later commands still run", async () => {
-    invokeMock.mockRejectedValueOnce(new Error("device busy"));
+  it.each<[string, (attempt: Attempt) => Mock]>([
+    ["the recorder starts", () => invokeMock],
+    ["the overlay switches to recording", ({ strategy }) => strategy.setPhase],
+    ["the session initialises", ({ session }) => session.onRecordingStart],
+  ])(
+    "fails while it still owns the recorder when %s fails, and later commands still run",
+    async (_stage, stageOf) => {
+      const attempt = press({ current: null }, (attempt) =>
+        stageOf(attempt).mockRejectedValueOnce(new Error("device busy")),
+      );
 
-    await expect(press().started).rejects.toThrow("device busy");
-    await stopRecorder();
-    expect(commands()).toEqual(["start_recording", "stop_recording"]);
-  });
+      await expect(attempt.started).rejects.toThrow("device busy");
+      expect(attempt.session.cleanup).not.toHaveBeenCalled();
+      await stopRecorder();
+      expect(commands()).toEqual(["start_recording", "stop_recording"]);
+    },
+  );
 });

@@ -595,22 +595,16 @@ export const DictationSideEffects = () => {
 
         sessionRef.current = session;
         strategyRef.current = strategy;
-        const [, sampleRate] = await Promise.all([
-          strategy.setPhase("recording"),
-          startRecordingAttempt({
-            session,
-            strategy,
-            preferredMicrophone,
-            sessionRef,
-          }),
-        ]);
-        if (sampleRate === null) {
-          return;
-        }
-
-        startRecordingTimers();
-        dimSystemVolume();
-        await session.onRecordingStart(sampleRate);
+        await startRecordingAttempt({
+          session,
+          strategy,
+          preferredMicrophone,
+          sessionRef,
+          onRecorderStarted: () => {
+            startRecordingTimers();
+            dimSystemVolume();
+          },
+        });
       } catch (error) {
         getLogger().error(`Failed to start recording: ${error}`);
 

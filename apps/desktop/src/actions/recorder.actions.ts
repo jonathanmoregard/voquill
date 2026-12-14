@@ -33,19 +33,24 @@ export type StartRecordingAttemptInput = {
   preferredMicrophone: Nullable<string>;
   /** The session of the attempt that owns the recorder. */
   sessionRef: { readonly current: TranscriptionSession | null };
+  /** Runs once the recorder started, before the session initialises. */
+  onRecorderStarted: () => void;
 };
 
 /**
- * Resolves to the recorder's sample rate, or to null when the attempt was
- * cancelled or replaced before its recorder started; whoever cancelled it
- * queued the stop that follows this start.
+ * Resolves once the session is recording, or once the attempt was cancelled
+ * or replaced and has cleaned up its own session; whoever cancelled it queued
+ * the stop that follows this start. Fails only while it owns the recorder.
  */
 export const startRecordingAttempt = async ({
   session,
   strategy,
   preferredMicrophone,
   sessionRef,
-}: StartRecordingAttemptInput): Promise<number | null> => {
+  onRecorderStarted,
+}: StartRecordingAttemptInput): Promise<void> => {
+  const ownsRecorder = () => sessionRef.current === session;
+  const phase = strategy.setPhase("recording");
   const started = enqueueRecorderOp(async () => {
     await strategy.onBeforeStart();
     await session.onBeforeRecordingStart?.();
@@ -60,10 +65,19 @@ export const startRecordingAttempt = async ({
     return sampleRate;
   });
 
-  await started.catch(() => undefined);
-  if (sessionRef.current !== session) {
-    session.cleanup();
-    return null;
+  await Promise.allSettled([phase, started]);
+  try {
+    if (ownsRecorder()) {
+      const [, sampleRate] = await Promise.all([phase, started]);
+      onRecorderStarted();
+      await session.onRecordingStart(sampleRate);
+    }
+  } catch (error) {
+    if (ownsRecorder()) {
+      throw error;
+    }
   }
-  return await started;
+  if (!ownsRecorder()) {
+    session.cleanup();
+  }
 };
