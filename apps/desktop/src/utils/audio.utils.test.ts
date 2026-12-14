@@ -233,7 +233,7 @@ describe("findSegmentCut", () => {
   const silence = (count: number) => Array.from({ length: count }, () => 0.05);
   const atFrame = (frame: number) => frame * VAD_FRAME_SAMPLES;
 
-  it("cuts halfway into the first pause once the segment is long enough", () => {
+  it("cuts halfway into a pause once the segment is long enough", () => {
     const probabilities = [
       ...speech(MIN_FRAMES),
       ...silence(PAUSE_FRAMES),
@@ -242,6 +242,21 @@ describe("findSegmentCut", () => {
 
     expect(findSegmentCut(probabilities, VAD_SAMPLE_RATE)).toBe(
       atFrame(MIN_FRAMES + Math.floor(PAUSE_FRAMES / 2)),
+    );
+  });
+
+  it("cuts at the last of several pauses that each leave the segment long enough", () => {
+    const probabilities = [
+      ...speech(MIN_FRAMES),
+      ...silence(PAUSE_FRAMES),
+      ...speech(MIN_FRAMES),
+      ...silence(PAUSE_FRAMES),
+      ...speech(10),
+    ];
+    const lastPauseStart = MIN_FRAMES * 2 + PAUSE_FRAMES;
+
+    expect(findSegmentCut(probabilities, VAD_SAMPLE_RATE)).toBe(
+      atFrame(lastPauseStart + Math.floor(PAUSE_FRAMES / 2)),
     );
   });
 

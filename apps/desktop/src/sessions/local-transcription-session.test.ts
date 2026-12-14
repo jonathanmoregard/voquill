@@ -8,12 +8,14 @@ type ChunkHandler = (event: { payload: { samples: number[] } }) => void;
 
 const {
   detectSpeechProbabilitiesMock,
+  getTranscribeAudioRepoMock,
   listenMock,
   logMock,
   prepareModelMock,
   transcribeAudioMock,
 } = vi.hoisted(() => ({
   detectSpeechProbabilitiesMock: vi.fn(),
+  getTranscribeAudioRepoMock: vi.fn(),
   listenMock: vi.fn(),
   logMock: vi.fn(),
   prepareModelMock: vi.fn(),
@@ -27,6 +29,10 @@ vi.mock("../actions/transcribe.actions", () => ({
 }));
 
 vi.mock("../actions/toast.actions", () => ({ showToast: vi.fn() }));
+
+vi.mock("../repos", () => ({
+  getTranscribeAudioRepo: getTranscribeAudioRepoMock,
+}));
 
 vi.mock("../sidecars", () => ({
   getLocalTranscriptionSidecarManager: () => ({
@@ -75,9 +81,15 @@ const splittable = (framesAfterPause = 10) => [
 
 const transcribed = (text: string): TranscribeAudioResult => ({
   rawTranscript: text,
+  discardedModelOutput: false,
   warnings: [],
   metadata: { modelSize: "base", transcriptionMode: "local" },
 });
+
+const discarded: TranscribeAudioResult = {
+  ...transcribed(""),
+  discardedModelOutput: true,
+};
 
 const deferred = <T>() => {
   let resolve!: (value: T) => void;
@@ -460,6 +472,94 @@ describe("LocalTranscriptionSession", () => {
 
     expect(transcribedSamples(2)).toEqual(audio);
     expect(result.rawTranscript).toBe("Whole clip.");
+  });
+
+  it("keeps transcribing with the backend bound at start after the mode changes", async () => {
+    const localBackend = { apiKeyId: null, warnings: [], repo: "local" };
+    getTranscribeAudioRepoMock.mockReturnValue(localBackend);
+    transcribeAudioMock
+      .mockResolvedValueOnce(transcribed("First part."))
+      .mockRejectedValueOnce(new Error("whisper crashed"))
+      .mockResolvedValueOnce(transcribed("Whole clip."));
+    const session = new LocalTranscriptionSession();
+    await session.onBeforeRecordingStart();
+    await session.onRecordingStart(SAMPLE_RATE);
+    getTranscribeAudioRepoMock.mockReturnValue({
+      apiKeyId: null,
+      warnings: [],
+      repo: "cloud",
+    });
+    const audio = splittable();
+    record(audio);
+    await vi.waitFor(() => expect(transcribeAudioMock).toHaveBeenCalledOnce());
+
+    await finalize(session, audio);
+
+    expect(transcribeAudioMock).toHaveBeenCalledTimes(3);
+    expect(
+      transcribeAudioMock.mock.calls.map(([input]) => input.transcriber),
+    ).toEqual([localBackend, localBackend, localBackend]);
+  });
+
+  it("transcribes the whole clip when a segment's transcript was discarded", async () => {
+    transcribeAudioMock
+      .mockResolvedValueOnce(discarded)
+      .mockResolvedValueOnce(transcribed("Whole clip."));
+    const session = await startRecording();
+    const audio = splittable();
+    record(audio);
+    await vi.waitFor(() => expect(transcribeAudioMock).toHaveBeenCalledOnce());
+
+    const result = await finalize(session, audio);
+
+    expect(transcribedSamples(1)).toEqual(audio);
+    expect(result.rawTranscript).toBe("Whole clip.");
+  });
+
+  it("transcribes the whole clip when the tail's transcript was discarded", async () => {
+    transcribeAudioMock
+      .mockResolvedValueOnce(transcribed("First part."))
+      .mockResolvedValueOnce(discarded)
+      .mockResolvedValueOnce(transcribed("Whole clip."));
+    const session = await startRecording();
+    const audio = splittable();
+    record(audio);
+    await vi.waitFor(() => expect(transcribeAudioMock).toHaveBeenCalledOnce());
+
+    const result = await finalize(session, audio);
+
+    expect(transcribedSamples(2)).toEqual(audio);
+    expect(result.rawTranscript).toBe("Whole clip.");
+  });
+
+  it("leaves only the audio after the last pause when one check finds several", async () => {
+    const firstSegment = deferred<TranscribeAudioResult>();
+    transcribeAudioMock
+      .mockReturnValueOnce(firstSegment.promise)
+      .mockResolvedValue(transcribed("more"));
+    const session = await startRecording();
+    const firstChunk = splittable();
+    const twoPauses = [
+      ...speech(MIN_SEGMENT_FRAMES),
+      ...silence(PAUSE_FRAMES),
+      ...speech(MIN_SEGMENT_FRAMES),
+      ...silence(PAUSE_FRAMES),
+      ...speech(10),
+    ];
+    record(firstChunk);
+    await vi.waitFor(() => expect(transcribeAudioMock).toHaveBeenCalledOnce());
+    record(twoPauses);
+
+    firstSegment.resolve(transcribed("one"));
+    await vi.waitFor(() =>
+      expect(transcribeAudioMock).toHaveBeenCalledTimes(2),
+    );
+    const audio = [...firstChunk, ...twoPauses];
+    const lastPauseCut = audio.length - atFrame(10 + PAUSE_FRAMES / 2);
+    await finalize(session, audio);
+
+    const tail = transcribedSamples(transcribeAudioMock.mock.calls.length - 1);
+    expect(tail).toEqual(audio.slice(lastPauseCut));
   });
 
   it("transcribes the whole clip when the streamed audio diverges from the recording", async () => {

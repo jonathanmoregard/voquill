@@ -4,18 +4,22 @@ import { storeTranscription, transcribeAudio } from "./transcribe.actions";
 
 const {
   addWordsToCurrentUserMock,
+  buildPromptMock,
   createTranscriptionMock,
   getAppStateMock,
   invokeMock,
+  logMock,
   produceAppStateMock,
   providerTranscribeMock,
   purgeStaleAudioMock,
   warningMock,
 } = vi.hoisted(() => ({
   addWordsToCurrentUserMock: vi.fn(),
+  buildPromptMock: vi.fn(),
   createTranscriptionMock: vi.fn(),
   getAppStateMock: vi.fn(),
   invokeMock: vi.fn(),
+  logMock: vi.fn(),
   produceAppStateMock: vi.fn(),
   providerTranscribeMock: vi.fn(),
   purgeStaleAudioMock: vi.fn(),
@@ -50,9 +54,9 @@ vi.mock("../utils/id.utils", () => ({
 
 vi.mock("../utils/log.utils", () => ({
   getLogger: () => ({
-    error: vi.fn(),
-    info: vi.fn(),
-    verbose: vi.fn(),
+    error: logMock,
+    info: logMock,
+    verbose: logMock,
     warning: warningMock,
   }),
 }));
@@ -64,7 +68,7 @@ vi.mock("../utils/user.utils", () => ({
 }));
 
 vi.mock("../utils/prompt.utils", () => ({
-  buildLocalizedTranscriptionPrompt: () => "",
+  buildLocalizedTranscriptionPrompt: () => buildPromptMock() ?? "",
   collectDictionaryEntries: () => [],
 }));
 
@@ -243,5 +247,75 @@ describe("transcribeAudio length check", () => {
 
     expect(result.rawTranscript).toBe("So here are five words.");
     expect(result.warnings).toEqual([]);
+  });
+});
+
+describe("transcribeAudio backend and hallucination guard", () => {
+  const sampleRate = 16_000;
+  const samples = Float32Array.from(
+    { length: sampleRate },
+    (_, index) => 0.01 * Math.sin(index / 10),
+  );
+  const glossaryEcho = "Claude Code Voquill";
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    getAppStateMock.mockReturnValue({
+      settings: { aiTranscription: { modelSize: null } },
+    });
+    buildPromptMock.mockReturnValue(`Glossary: ${glossaryEcho}`);
+    invokeMock.mockResolvedValue([0.9, 0.9, 0.9, 0.9]);
+    providerTranscribeMock.mockResolvedValue({ text: "hello", metadata: {} });
+  });
+
+  it("transcribes with the backend the caller bound instead of the current one", async () => {
+    const boundTranscribe = vi.fn().mockResolvedValue({
+      text: "bound",
+      metadata: {},
+    });
+
+    const result = await transcribeAudio({
+      samples,
+      sampleRate,
+      transcriber: {
+        repo: { transcribeAudio: boundTranscribe },
+        apiKeyId: "bound-key",
+        warnings: [],
+      } as never,
+    });
+
+    expect(providerTranscribeMock).not.toHaveBeenCalled();
+    expect(result.rawTranscript).toBe("bound");
+    expect(result.metadata.transcriptionApiKeyId).toBe("bound-key");
+  });
+
+  it("reports a transcript discarded as a prompt echo apart from silence", async () => {
+    providerTranscribeMock.mockResolvedValue({
+      text: glossaryEcho,
+      metadata: {},
+    });
+
+    const echo = await transcribeAudio({ samples, sampleRate });
+    invokeMock.mockResolvedValueOnce([0.01, 0.02]);
+    const silent = await transcribeAudio({ samples, sampleRate });
+
+    expect(echo.rawTranscript).toBe("");
+    expect(echo.discardedModelOutput).toBe(true);
+    expect(silent.rawTranscript).toBe("");
+    expect(silent.discardedModelOutput).toBe(false);
+  });
+
+  it("keeps the text of a discarded transcript out of the log", async () => {
+    providerTranscribeMock.mockResolvedValue({
+      text: glossaryEcho,
+      metadata: {},
+    });
+
+    await transcribeAudio({ samples, sampleRate });
+
+    const logged = [...warningMock.mock.calls, ...logMock.mock.calls].map(
+      (args) => args.map(String).join(" "),
+    );
+    expect(logged.some((line) => line.includes(glossaryEcho))).toBe(false);
   });
 });

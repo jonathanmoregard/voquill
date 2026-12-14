@@ -11,6 +11,7 @@ import {
   getGenerateTextRepo,
   getTranscribeAudioRepo,
   getTranscriptionRepo,
+  TranscribeAudioRepoOutput,
 } from "../repos";
 import { getAppState, produceAppState } from "../store";
 import { PostProcessingMode, TranscriptionMode } from "../types/ai.types";
@@ -104,6 +105,8 @@ export type TranscribeAudioInput = {
   dictationLanguage?: string;
   /** The caller judges the joined transcript's length against the whole clip. */
   partOfLongerClip?: boolean;
+  /** Defaults to the backend the current settings select. */
+  transcriber?: TranscribeAudioRepoOutput;
 };
 
 export type TranscribeAudioMetadata = {
@@ -117,6 +120,8 @@ export type TranscribeAudioMetadata = {
 
 export type TranscribeAudioResult = {
   rawTranscript: string;
+  /** The model returned text that the hallucination guard threw away. */
+  discardedModelOutput: boolean;
   warnings: string[];
   metadata: TranscribeAudioMetadata;
 };
@@ -156,6 +161,7 @@ export const transcribeAudio = async ({
   sampleRate,
   dictationLanguage: dictationLanguageOverride,
   partOfLongerClip = false,
+  transcriber,
 }: TranscribeAudioInput): Promise<TranscribeAudioResult> => {
   const state = getAppState();
 
@@ -166,7 +172,12 @@ export const transcribeAudio = async ({
     getLogger().warning(
       "Skipping transcription: capture device produced no signal (every sample zero)",
     );
-    return { rawTranscript: "", warnings: [], metadata };
+    return {
+      rawTranscript: "",
+      discardedModelOutput: false,
+      warnings: [],
+      metadata,
+    };
   }
 
   try {
@@ -175,7 +186,12 @@ export const transcribeAudio = async ({
       getLogger().info(
         `Skipping transcription: no speech in clip (${speech.speechFrames} frames at speech probability >= ${VAD_SPEECH_PROBABILITY}, need ${VAD_MIN_SPEECH_FRAMES}; max probability ${speech.maxProbability.toFixed(2)})`,
       );
-      return { rawTranscript: "", warnings: [], metadata };
+      return {
+        rawTranscript: "",
+        discardedModelOutput: false,
+        warnings: [],
+        metadata,
+      };
     }
   } catch (error) {
     getLogger().warning(
@@ -187,7 +203,7 @@ export const transcribeAudio = async ({
     repo: transcribeRepo,
     apiKeyId: transcriptionApiKeyId,
     warnings: transcribeWarnings,
-  } = getTranscribeAudioRepo();
+  } = transcriber ?? getTranscribeAudioRepo();
   warnings.push(...transcribeWarnings);
 
   const dictationLanguage = dictationLanguageOverride
@@ -229,9 +245,10 @@ export const transcribeAudio = async ({
   )
     ? ""
     : modelOutput;
-  if (modelOutput && !rawTranscript) {
+  const discardedModelOutput = Boolean(modelOutput) && !rawTranscript;
+  if (discardedModelOutput) {
     getLogger().warning(
-      `Discarded transcript echoing the transcription prompt: "${modelOutput}"`,
+      `Discarded transcript echoing the transcription prompt (${modelOutput.length} chars)`,
     );
   }
 
@@ -265,6 +282,7 @@ export const transcribeAudio = async ({
 
   return {
     rawTranscript,
+    discardedModelOutput,
     warnings: dedup(warnings),
     metadata,
   };

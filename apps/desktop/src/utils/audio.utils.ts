@@ -154,9 +154,10 @@ const msToVadFrames = (ms: number): number =>
 
 /**
  * Sample offset (at `sampleRate`) where a recording can be split: halfway into
- * the first pause of SEGMENT_PAUSE_MS that leaves at least `minSegmentMs`
- * before it. The offset depends only on where the pause starts, so it stays
- * the same however much more of the pause is analysed later.
+ * the last pause of SEGMENT_PAUSE_MS that leaves at least `minSegmentMs`
+ * before it, so one segment takes all the audio that is ready. The offset
+ * depends only on where the pause starts, so it stays the same however much
+ * more of the pause is analysed later.
  */
 export const findSegmentCut = (
   probabilities: number[],
@@ -166,6 +167,7 @@ export const findSegmentCut = (
   const pauseFrames = msToVadFrames(SEGMENT_PAUSE_MS);
   const minFrames = msToVadFrames(minSegmentMs);
   let pauseStart = 0;
+  let lastCutFrame: number | null = null;
 
   for (let frame = 0; frame < probabilities.length; frame += 1) {
     if ((probabilities[frame] ?? 0) >= VAD_SPEECH_PROBABILITY) {
@@ -175,13 +177,15 @@ export const findSegmentCut = (
 
     const cutFrame = pauseStart + Math.floor(pauseFrames / 2);
     if (frame + 1 - pauseStart === pauseFrames && cutFrame >= minFrames) {
-      return Math.round(
-        (cutFrame * VAD_FRAME_SAMPLES * sampleRate) / VAD_SAMPLE_RATE,
-      );
+      lastCutFrame = cutFrame;
     }
   }
 
-  return null;
+  return lastCutFrame === null
+    ? null
+    : Math.round(
+        (lastCutFrame * VAD_FRAME_SAMPLES * sampleRate) / VAD_SAMPLE_RATE,
+      );
 };
 
 export const detectSpeechProbabilities = async (

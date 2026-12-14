@@ -5,6 +5,7 @@ import {
   TranscribeAudioResult,
   transcribeAudio,
 } from "../actions/transcribe.actions";
+import { getTranscribeAudioRepo, TranscribeAudioRepoOutput } from "../repos";
 import { getLocalTranscriptionSidecarManager } from "../sidecars";
 import { getAppState } from "../store";
 import {
@@ -40,6 +41,28 @@ const VAD_INTERVAL_MS = 1_000;
 const VAD_OVERLAP_MS = 2 * SEGMENT_PAUSE_MS;
 
 /**
+ * Transcribes part of the clip. A piece whose text was discarded as a
+ * hallucination may still have held speech, so it fails like any other
+ * unusable piece and the whole clip is transcribed instead.
+ */
+const transcribePiece = async (
+  samples: Float32Array,
+  sampleRate: number,
+  transcriber: TranscribeAudioRepoOutput,
+): Promise<TranscribeAudioResult> => {
+  const result = await transcribeAudio({
+    samples,
+    sampleRate,
+    partOfLongerClip: true,
+    transcriber,
+  });
+  if (result.discardedModelOutput) {
+    throw new Error("its transcript was discarded as a hallucination");
+  }
+  return result;
+};
+
+/**
  * Audio streamed in while the user holds the hotkey. Whenever no segment is
  * being transcribed, the untranscribed audio is checked for a pause and the
  * part before it is transcribed, so segment size adapts to how fast the
@@ -56,6 +79,11 @@ class SegmentedRecording {
   private stopped = false;
   private work: Promise<void> | null = null;
   private unlisten: UnlistenFn | null = null;
+  private transcriber: TranscribeAudioRepoOutput;
+
+  constructor(transcriber: TranscribeAudioRepoOutput) {
+    this.transcriber = transcriber;
+  }
 
   async subscribe(): Promise<void> {
     const unlisten = await listen<AudioChunkPayload>("audio_chunk", (event) =>
@@ -176,11 +204,7 @@ class SegmentedRecording {
       `[local-session] transcribing segment ${this.segments.length + 1} (${(segment.length / sampleRate).toFixed(1)}s) while recording`,
     );
     this.segments.push(
-      await transcribeAudio({
-        samples: segment,
-        sampleRate,
-        partOfLongerClip: true,
-      }),
+      await transcribePiece(segment, sampleRate, this.transcriber),
     );
   }
 }
@@ -221,12 +245,14 @@ const joinSegments = (
  */
 export class LocalTranscriptionSession implements TranscriptionSession {
   private recording: SegmentedRecording | null = null;
+  /** Bound once, so a settings change mid-recording cannot send its audio elsewhere. */
+  private transcriber = getTranscribeAudioRepo();
 
   async onBeforeRecordingStart(): Promise<void> {
     this.cleanup();
     this.prepareModel();
 
-    const recording = new SegmentedRecording();
+    const recording = new SegmentedRecording(this.transcriber);
     this.recording = recording;
     try {
       await recording.subscribe();
@@ -295,11 +321,11 @@ export class LocalTranscriptionSession implements TranscriptionSession {
     audio: StopRecordingResponse,
   ): Promise<TranscriptionSessionResult> {
     try {
-      const tail = await transcribeAudio({
-        samples: samples.subarray(recording.consumed),
+      const tail = await transcribePiece(
+        samples.subarray(recording.consumed),
         sampleRate,
-        partOfLongerClip: true,
-      });
+        this.transcriber,
+      );
       return joinSegments(
         [...recording.segments, tail],
         Math.round(performance.now() - releasedAt),
@@ -316,7 +342,9 @@ export class LocalTranscriptionSession implements TranscriptionSession {
   private async transcribeWholeClip(
     audio: StopRecordingResponse,
   ): Promise<TranscriptionSessionResult> {
-    return await new BatchTranscriptionSession().finalize(audio);
+    return await new BatchTranscriptionSession(this.transcriber).finalize(
+      audio,
+    );
   }
 
   private prepareModel(): void {
