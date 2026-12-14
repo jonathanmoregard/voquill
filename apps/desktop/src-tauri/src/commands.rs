@@ -1137,16 +1137,15 @@ pub async fn clear_local_data(
     database: State<'_, crate::state::OptionKeyDatabase>,
 ) -> Result<(), String> {
     let pool = database.pool();
-    let staged_audio =
-        crate::system::audio_store::stage_audio_removal(&app).map_err(|err| err.to_string())?;
+    let cleared_at = SystemTime::now();
 
-    if let Err(err) = clear_local_tables(&pool).await {
-        if let Err(restore_err) = staged_audio.restore() {
-            log::error!("Failed to restore audio after a failed clear: {restore_err}");
-        }
-        return Err(err.to_string());
+    clear_local_tables(&pool)
+        .await
+        .map_err(|err| err.to_string())?;
+
+    if let Err(err) = delete_unreferenced_audio(&app, &pool, Some(cleared_at)).await {
+        log::warn!("Failed to delete cleared audio, will retry at startup: {err}");
     }
-    staged_audio.finish();
 
     if let Err(err) = sqlx::query("VACUUM").execute(&pool).await {
         log::warn!("VACUUM failed after clearing local data: {err}");
@@ -1174,6 +1173,29 @@ async fn clear_local_tables(pool: &sqlx::SqlitePool) -> Result<(), sqlx::Error> 
             .await?;
     }
     transaction.commit().await
+}
+
+pub async fn delete_unreferenced_audio(
+    app: &AppHandle,
+    pool: &sqlx::SqlitePool,
+    written_before: Option<SystemTime>,
+) -> Result<usize, String> {
+    let referenced = sqlx::query_scalar::<_, String>(
+        "SELECT audio_path FROM transcriptions WHERE audio_path IS NOT NULL",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|err| err.to_string())?
+    .into_iter()
+    .filter_map(|path| {
+        PathBuf::from(path)
+            .file_name()
+            .map(|name| name.to_os_string())
+    })
+    .collect();
+
+    crate::system::audio_store::delete_unreferenced_audio(app, &referenced, written_before)
+        .map_err(|err| err.to_string())
 }
 
 #[tauri::command]

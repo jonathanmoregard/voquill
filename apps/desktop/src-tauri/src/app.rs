@@ -134,10 +134,6 @@ pub fn build() -> tauri::Builder<tauri::Wry> {
             // Purge old log files, keeping the latest 10
             crate::system::diagnostics::purge_old_logs(app.handle());
 
-            if let Err(err) = crate::system::audio_store::sweep_cleared_audio(app.handle()) {
-                log::warn!("Failed to delete audio left by an interrupted clear: {err}");
-            }
-
             // Write startup diagnostics for debugging
             crate::system::diagnostics::write_startup_diagnostics(app.handle());
 
@@ -156,6 +152,24 @@ pub fn build() -> tauri::Builder<tauri::Wry> {
             .map_err(|err| -> Box<dyn std::error::Error> { Box::new(err) })?;
 
             app.manage(crate::state::OptionKeyDatabase::new(pool.clone()));
+
+            {
+                let app_handle = app.handle().clone();
+                let pool = pool.clone();
+                let started_at = std::time::SystemTime::now();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(err) = crate::commands::delete_unreferenced_audio(
+                        &app_handle,
+                        &pool,
+                        Some(started_at),
+                    )
+                    .await
+                    {
+                        log::warn!("Failed to delete unreferenced audio at startup: {err}");
+                    }
+                });
+            }
+
             app.manage(crate::state::GoogleOAuthState::from_env());
             app.manage(crate::state::OverlayState::new());
             app.manage(crate::state::RemoteReceiverState::new());

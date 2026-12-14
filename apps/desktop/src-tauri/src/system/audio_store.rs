@@ -1,6 +1,9 @@
+use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use tauri::Manager;
 
@@ -9,7 +12,6 @@ use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
 use crate::domain::TranscriptionAudioSnapshot;
 
 const AUDIO_DIR_NAME: &str = "transcription-audio";
-const AUDIO_TRASH_DIR_NAME: &str = "transcription-audio.cleared";
 
 fn map_hound_error(err: hound::Error) -> io::Error {
     io::Error::other(err.to_string())
@@ -40,59 +42,49 @@ pub fn audio_dir(app: &tauri::AppHandle) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-/// The audio directory renamed aside, so it can be put back if the rest of a
-/// clear fails, or deleted once the clear has committed.
-pub struct StagedAudioRemoval {
-    dir: PathBuf,
-    trash: PathBuf,
-    staged: bool,
+/// Deletes saved clips that no transcription references. Clips written at or
+/// after `written_before` are kept: their row may not be inserted yet.
+pub fn delete_unreferenced_audio(
+    app: &tauri::AppHandle,
+    referenced: &HashSet<OsString>,
+    written_before: Option<SystemTime>,
+) -> io::Result<usize> {
+    delete_unreferenced_in(
+        &app_data_dir(app)?.join(AUDIO_DIR_NAME),
+        referenced,
+        written_before,
+    )
 }
 
-impl StagedAudioRemoval {
-    fn stage(base: &Path) -> io::Result<Self> {
-        let dir = base.join(AUDIO_DIR_NAME);
-        let trash = base.join(AUDIO_TRASH_DIR_NAME);
-        remove_dir_if_present(&trash)?;
-        let staged = match fs::rename(&dir, &trash) {
-            Ok(()) => true,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+fn delete_unreferenced_in(
+    dir: &Path,
+    referenced: &HashSet<OsString>,
+    written_before: Option<SystemTime>,
+) -> io::Result<usize> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err),
+    };
+
+    let mut deleted = 0;
+    for entry in entries {
+        let entry = entry?;
+        if referenced.contains(&entry.file_name()) || !entry.file_type()?.is_file() {
+            continue;
+        }
+        if let Some(cutoff) = written_before {
+            if entry.metadata()?.modified()? >= cutoff {
+                continue;
+            }
+        }
+        match fs::remove_file(entry.path()) {
+            Ok(()) => deleted += 1,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
-        };
-        Ok(Self { dir, trash, staged })
-    }
-
-    pub fn restore(self) -> io::Result<()> {
-        if !self.staged {
-            return Ok(());
-        }
-        fs::create_dir_all(&self.dir)?;
-        let entries = fs::read_dir(&self.trash)?.collect::<io::Result<Vec<_>>>()?;
-        for entry in entries {
-            fs::rename(entry.path(), self.dir.join(entry.file_name()))?;
-        }
-        fs::remove_dir(&self.trash)
-    }
-
-    pub fn finish(self) {
-        if let Err(err) = remove_dir_if_present(&self.trash) {
-            log::warn!("Failed to delete cleared audio, will retry at startup: {err}");
         }
     }
-}
-
-pub fn stage_audio_removal(app: &tauri::AppHandle) -> io::Result<StagedAudioRemoval> {
-    StagedAudioRemoval::stage(&app_data_dir(app)?)
-}
-
-pub fn sweep_cleared_audio(app: &tauri::AppHandle) -> io::Result<()> {
-    remove_dir_if_present(&app_data_dir(app)?.join(AUDIO_TRASH_DIR_NAME))
-}
-
-fn remove_dir_if_present(dir: &Path) -> io::Result<()> {
-    match fs::remove_dir_all(dir) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
-    }
+    Ok(deleted)
 }
 
 pub fn audio_path_for(app: &tauri::AppHandle, transcription_id: &str) -> io::Result<PathBuf> {
@@ -322,70 +314,52 @@ pub fn load_audio_samples(path: &Path) -> io::Result<(Vec<f32>, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
-    fn base_with_clip(name: &str) -> PathBuf {
-        let base = std::env::temp_dir().join(format!("voquill-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(base.join(AUDIO_DIR_NAME)).unwrap();
-        fs::write(base.join(AUDIO_DIR_NAME).join("clip.wav"), b"RIFF").unwrap();
-        base
+    fn dir_with(name: &str, files: &[&str]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("voquill-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for file in files {
+            fs::write(dir.join(file), b"RIFF").unwrap();
+        }
+        dir
+    }
+
+    fn names(files: &[&str]) -> HashSet<OsString> {
+        files.iter().map(OsString::from).collect()
     }
 
     #[test]
-    fn finished_removal_deletes_every_clip() {
-        let base = base_with_clip("finish");
+    fn deletes_only_clips_no_transcription_references() {
+        let dir = dir_with("unreferenced", &["kept.wav", "orphan.wav"]);
 
-        StagedAudioRemoval::stage(&base).unwrap().finish();
+        let deleted = delete_unreferenced_in(&dir, &names(&["kept.wav"]), None).unwrap();
 
-        assert!(!base.join(AUDIO_DIR_NAME).exists());
-        assert!(!base.join(AUDIO_TRASH_DIR_NAME).exists());
+        assert_eq!(deleted, 1);
+        assert!(dir.join("kept.wav").exists());
+        assert!(!dir.join("orphan.wav").exists());
     }
 
     #[test]
-    fn restored_removal_puts_every_clip_back() {
-        let base = base_with_clip("restore");
+    fn keeps_clips_written_since_the_cutoff() {
+        let cutoff = SystemTime::now() - Duration::from_secs(60);
+        let dir = dir_with("cutoff", &["saving.wav"]);
 
-        let staged = StagedAudioRemoval::stage(&base).unwrap();
-        assert!(!base.join(AUDIO_DIR_NAME).exists());
-        staged.restore().unwrap();
+        let deleted = delete_unreferenced_in(&dir, &HashSet::new(), Some(cutoff)).unwrap();
 
-        assert!(base.join(AUDIO_DIR_NAME).join("clip.wav").exists());
-        assert!(!base.join(AUDIO_TRASH_DIR_NAME).exists());
+        assert_eq!(deleted, 0);
+        assert!(dir.join("saving.wav").exists());
     }
 
     #[test]
-    fn restore_merges_into_a_dir_recreated_during_the_clear() {
-        let base = base_with_clip("recreated");
+    fn a_missing_audio_dir_has_nothing_to_delete() {
+        let dir = std::env::temp_dir().join(format!("voquill-missing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
 
-        let staged = StagedAudioRemoval::stage(&base).unwrap();
-        fs::create_dir_all(base.join(AUDIO_DIR_NAME)).unwrap();
-        fs::write(base.join(AUDIO_DIR_NAME).join("new.wav"), b"RIFF").unwrap();
-        staged.restore().unwrap();
-
-        assert!(base.join(AUDIO_DIR_NAME).join("clip.wav").exists());
-        assert!(base.join(AUDIO_DIR_NAME).join("new.wav").exists());
-        assert!(!base.join(AUDIO_TRASH_DIR_NAME).exists());
-    }
-
-    #[test]
-    fn staging_replaces_trash_left_by_an_interrupted_clear() {
-        let base = base_with_clip("stale");
-        fs::create_dir_all(base.join(AUDIO_TRASH_DIR_NAME)).unwrap();
-        fs::write(base.join(AUDIO_TRASH_DIR_NAME).join("old.wav"), b"RIFF").unwrap();
-
-        StagedAudioRemoval::stage(&base).unwrap().restore().unwrap();
-
-        assert!(base.join(AUDIO_DIR_NAME).join("clip.wav").exists());
-        assert!(!base.join(AUDIO_TRASH_DIR_NAME).exists());
-    }
-
-    #[test]
-    fn staging_without_an_audio_dir_is_a_no_op() {
-        let base = base_with_clip("absent");
-        fs::remove_dir_all(base.join(AUDIO_DIR_NAME)).unwrap();
-
-        StagedAudioRemoval::stage(&base).unwrap().restore().unwrap();
-
-        assert!(!base.join(AUDIO_DIR_NAME).exists());
+        assert_eq!(
+            delete_unreferenced_in(&dir, &HashSet::new(), None).unwrap(),
+            0
+        );
     }
 }
