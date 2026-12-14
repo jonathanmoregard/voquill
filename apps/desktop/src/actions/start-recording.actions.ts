@@ -57,17 +57,24 @@ export const startRecordingAttempt = async ({
     getLogger().info(
       `Starting recording (mic=${preferredMicrophone ?? "default"})`,
     );
-    const [, { sampleRate }] = await Promise.all([
+    const [phase, nativeStart] = await Promise.allSettled([
       strategy.setPhase("recording"),
       invoke<StartRecordingResponse>("start_recording", {
         args: { preferredMicrophone },
       }),
     ]);
-    recorderStarted = true;
+    recorderStarted = nativeStart.status === "fulfilled";
     if (!ownsRecorder()) {
       return abandon();
     }
+    if (phase.status === "rejected") {
+      throw phase.reason;
+    }
+    if (nativeStart.status === "rejected") {
+      throw nativeStart.reason;
+    }
 
+    const { sampleRate } = nativeStart.value;
     getLogger().verbose(`Recording started (sampleRate=${sampleRate})`);
     await session.onRecordingStart(sampleRate);
     return ownsRecorder() ? "started" : abandon();

@@ -132,6 +132,22 @@ describe("startRecordingAttempt", () => {
     expect(session.onRecordingStart).not.toHaveBeenCalled();
   });
 
+  it("reports a recorder it started after being cancelled while the phase change failed", async () => {
+    const { strategy, sessionRef, attempt } = setUp();
+    const starting = deferred<{ sampleRate: number }>();
+    invokeMock.mockReturnValueOnce(starting.promise);
+    const phase = deferred();
+    strategy.setPhase.mockReturnValueOnce(phase.promise);
+
+    const outcome = attempt();
+    await vi.waitFor(() => expect(startCalls()).toHaveLength(1));
+    sessionRef.current = null;
+    phase.reject(new Error("overlay gone"));
+    starting.resolve({ sampleRate: SAMPLE_RATE });
+
+    expect(await outcome).toBe("orphaned");
+  });
+
   it("does not fail a newer attempt when its own start fails after being replaced", async () => {
     const { sessionRef, attempt } = setUp();
     const starting = deferred<{ sampleRate: number }>();
