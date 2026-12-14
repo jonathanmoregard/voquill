@@ -103,6 +103,17 @@ class LocalTranscriptionSidecarFacade {
     return result;
   }
 
+  async prepareModel({
+    model,
+    preferGpu,
+  }: {
+    model: LocalWhisperModel;
+    preferGpu: boolean;
+  }): Promise<void> {
+    const sidecar = await this.resolveRuntime(preferGpu);
+    await sidecar.ensureModelReady(model);
+  }
+
   async transcribe(
     input: LocalSidecarTranscribeInput,
   ): Promise<LocalSidecarTranscribeOutput> {

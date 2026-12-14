@@ -11,6 +11,7 @@ import {
   getGenerateTextRepo,
   getTranscribeAudioRepo,
   getTranscriptionRepo,
+  TranscribeAudioRepoOutput,
 } from "../repos";
 import { getAppState, produceAppState } from "../store";
 import { PostProcessingMode, TranscriptionMode } from "../types/ai.types";
@@ -47,8 +48,8 @@ import {
 } from "../utils/prompt.utils";
 import { getToneById, getToneConfig } from "../utils/tone.utils";
 import {
+  getIncompleteTranscriptWarnings,
   isHallucinatedTranscript,
-  isSuspiciouslyShortTranscript,
 } from "../utils/transcribe.utils";
 import {
   getMyEffectiveUserId,
@@ -102,6 +103,10 @@ export type TranscribeAudioInput = {
   samples: AudioSamples;
   sampleRate: number;
   dictationLanguage?: string;
+  /** The caller judges the joined transcript's length against the whole clip. */
+  partOfLongerClip?: boolean;
+  /** Defaults to the backend the current settings select. */
+  transcriber?: TranscribeAudioRepoOutput;
 };
 
 export type TranscribeAudioMetadata = {
@@ -153,6 +158,8 @@ export const transcribeAudio = async ({
   samples,
   sampleRate,
   dictationLanguage: dictationLanguageOverride,
+  partOfLongerClip = false,
+  transcriber,
 }: TranscribeAudioInput): Promise<TranscribeAudioResult> => {
   const state = getAppState();
 
@@ -184,7 +191,7 @@ export const transcribeAudio = async ({
     repo: transcribeRepo,
     apiKeyId: transcriptionApiKeyId,
     warnings: transcribeWarnings,
-  } = getTranscribeAudioRepo();
+  } = transcriber ?? getTranscribeAudioRepo();
   warnings.push(...transcribeWarnings);
 
   const dictationLanguage = dictationLanguageOverride
@@ -216,19 +223,15 @@ export const transcribeAudio = async ({
     language: whisperLanguage,
   });
   const transcribeDuration = performance.now() - transcribeStart;
-  const modelOutput = transcribeOutput.text.trim();
+  const rawTranscript = transcribeOutput.text.trim();
 
   // Backstop for what survives the speech gate: quiet-but-real audio can still
   // come back as the glossary the model was primed with rather than as speech.
-  const rawTranscript = isHallucinatedTranscript(
-    modelOutput,
-    transcriptionPrompt,
-  )
-    ? ""
-    : modelOutput;
-  if (modelOutput && !rawTranscript) {
-    getLogger().warning(
-      `Discarded transcript echoing the transcription prompt: "${modelOutput}"`,
+  // The clip passed the speech gate, so it fails rather than reads as silence
+  // and its audio is kept for a retry.
+  if (isHallucinatedTranscript(rawTranscript, transcriptionPrompt)) {
+    throw new Error(
+      `Discarded a ${rawTranscript.length}-char transcript echoing the transcription prompt`,
     );
   }
 
@@ -236,14 +239,12 @@ export const transcribeAudio = async ({
     `Transcription complete in ${Math.round(transcribeDuration)}ms (${rawTranscript.length} chars, mode=${transcribeOutput.metadata?.transcriptionMode ?? "unknown"})`,
   );
 
-  const clipDurationSec = (samples?.length ?? 0) / sampleRate;
-  if (isSuspiciouslyShortTranscript(rawTranscript.length, clipDurationSec)) {
-    const charsPerSecond = rawTranscript.length / clipDurationSec;
-    getLogger().warning(
-      `Transcript suspiciously short for clip: ${rawTranscript.length} chars over ${clipDurationSec.toFixed(1)}s (${charsPerSecond.toFixed(2)} chars/s) — the model may have ignored part of the audio`,
-    );
+  if (!partOfLongerClip) {
     warnings.push(
-      "The transcript looks much shorter than the recording — it may be incomplete.",
+      ...getIncompleteTranscriptWarnings(
+        rawTranscript,
+        (samples?.length ?? 0) / sampleRate,
+      ),
     );
   }
 

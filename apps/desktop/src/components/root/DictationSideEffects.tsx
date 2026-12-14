@@ -15,6 +15,10 @@ import {
 } from "../../actions/chat.actions";
 import { finalizeTranscriptionSession } from "../../actions/finalize-transcription.actions";
 import { refreshMember } from "../../actions/member.actions";
+import {
+  startRecordingAttempt,
+  stopRecorder,
+} from "../../actions/recorder.actions";
 import { dismissToast, showToast } from "../../actions/toast.actions";
 import {
   switchWritingStyleBackward,
@@ -98,10 +102,6 @@ import {
 } from "../../utils/user.utils";
 import { surfaceMainWindow } from "../../utils/window.utils";
 
-type StartRecordingResponse = {
-  sampleRate: number;
-};
-
 type AbortMessage = {
   title?: string;
   body: unknown;
@@ -117,7 +117,6 @@ export const DictationSideEffects = () => {
 
   const strategyRef = useRef<BaseStrategy | null>(null);
   const sessionRef = useRef<TranscriptionSession | null>(null);
-  const preDictationVolumeRef = useRef<number | null>(null);
   const recordingWarningTimerRef = useRef<NodeJS.Timeout | null>(null);
   const recordingAutoStopTimerRef = useRef<NodeJS.Timeout | null>(null);
   const cancelPromptTimerRef = useRef<NodeJS.Timeout | null>(null);
@@ -183,30 +182,6 @@ export const DictationSideEffects = () => {
     [dictationController, agentController, additionalLanguageControllers],
   );
 
-  const restoreSystemVolume = useCallback(() => {
-    const savedVolume = preDictationVolumeRef.current;
-    preDictationVolumeRef.current = null;
-    if (savedVolume !== null) {
-      invoke("set_system_volume", { volume: savedVolume }).catch((e) =>
-        getLogger().verbose(`Failed to restore system volume: ${e}`),
-      );
-    }
-  }, []);
-
-  const dimSystemVolume = useCallback(async () => {
-    const dimLevel = getAppState().userPrefs?.dictationAudioDim ?? 1.0;
-    if (dimLevel >= 1.0) return;
-
-    try {
-      const currentVolume = await invoke<number>("get_system_volume");
-      preDictationVolumeRef.current = currentVolume;
-      const dimmedVolume = currentVolume * dimLevel;
-      await invoke("set_system_volume", { volume: dimmedVolume });
-    } catch (e) {
-      getLogger().verbose(`Failed to dim system volume: ${e}`);
-    }
-  }, []);
-
   const clearRecordingTimers = useCallback(() => {
     if (recordingWarningTimerRef.current) {
       clearTimeout(recordingWarningTimerRef.current);
@@ -257,9 +232,8 @@ export const DictationSideEffects = () => {
       clearRecordingTimers();
       clearCancelPromptTimer();
       hardResetHotkeyState();
-      restoreSystemVolume();
       invoke<void>("set_phase", { phase: "idle" });
-      invoke("stop_recording").catch((e) =>
+      stopRecorder().catch((e) =>
         getLogger().verbose(`stop_recording failed during abort: ${e}`),
       );
 
@@ -284,7 +258,6 @@ export const DictationSideEffects = () => {
       clearRecordingState,
       clearRecordingTimers,
       hardResetHotkeyState,
-      restoreSystemVolume,
       intl,
     ],
   );
@@ -292,7 +265,6 @@ export const DictationSideEffects = () => {
   const stopRecordingRaw = useCallback(async (): Promise<RawStopResp> => {
     getLogger().info("Stopping recording");
     clearRecordingTimers();
-    restoreSystemVolume();
 
     const [audio, a11yInfo, appTarget] = await getLogger().stopwatch(
       "stopRecording",
@@ -306,7 +278,7 @@ export const DictationSideEffects = () => {
           getLogger().verbose("Invoking stop_recording and fetching a11y info");
           const [, outAudio, outA11yInfo, outAppTarget] = await Promise.all([
             strategyRef.current?.setPhase("loading"),
-            invoke<StopRecordingResponse>("stop_recording"),
+            stopRecorder(),
             invoke<TextFieldInfo>("get_text_field_info").catch((error) => {
               getLogger().verbose(`Failed to get text field info: ${error}`);
               return null;
@@ -432,7 +404,7 @@ export const DictationSideEffects = () => {
     return {
       shouldContinue: result.shouldContinue,
     };
-  }, [restoreSystemVolume]);
+  }, []);
 
   const stopRecording = useCallback(async () => {
     if (isStoppingRef.current) {
@@ -595,28 +567,13 @@ export const DictationSideEffects = () => {
 
         sessionRef.current = session;
         strategyRef.current = strategy;
-        await strategy.onBeforeStart();
-
-        getLogger().info(
-          `Starting recording (mic=${preferredMicrophone ?? "default"})`,
-        );
-        const [, startRecordingResult] = await Promise.all([
-          strategy.setPhase("recording"),
-          invoke<StartRecordingResponse>("start_recording", {
-            args: { preferredMicrophone },
-          }),
-        ]);
-
-        const sampleRate = startRecordingResult.sampleRate;
-        getLogger().verbose(`Recording started (sampleRate=${sampleRate})`);
-        await sessionRef.current.onRecordingStart(sampleRate);
-        if (!sessionRef.current || !strategyRef.current) {
-          abortRecording();
-          return;
-        }
-
-        startRecordingTimers();
-        dimSystemVolume();
+        await startRecordingAttempt({
+          session,
+          strategy,
+          preferredMicrophone,
+          sessionRef,
+          onRecorderStarted: startRecordingTimers,
+        });
       } catch (error) {
         getLogger().error(`Failed to start recording: ${error}`);
 
@@ -628,11 +585,6 @@ export const DictationSideEffects = () => {
 
         hardResetHotkeyState();
         clearRecordingTimers();
-        invoke("stop_recording").catch((e) =>
-          getLogger().verbose(
-            `stop_recording failed during error handling: ${e}`,
-          ),
-        );
 
         showToast({
           message: intl.formatMessage({
@@ -647,7 +599,6 @@ export const DictationSideEffects = () => {
       abortRecording,
       clearRecordingState,
       clearRecordingTimers,
-      dimSystemVolume,
       hardResetHotkeyState,
       intl,
     ],
@@ -799,7 +750,7 @@ export const DictationSideEffects = () => {
     clearRecordingTimers();
     hardResetHotkeyState();
     invoke<void>("set_phase", { phase: "idle" }).catch(console.error);
-    invoke("stop_recording").catch((e) =>
+    stopRecorder().catch((e) =>
       getLogger().verbose(
         `stop_recording failed during type mode switch: ${e}`,
       ),

@@ -1,6 +1,7 @@
 import { retry } from "@voquill/utilities";
 import { showToast } from "../actions/toast.actions";
 import { transcribeAudio } from "../actions/transcribe.actions";
+import { TranscribeAudioRepoOutput } from "../repos";
 import {
   StopRecordingResponse,
   TranscriptionSession,
@@ -13,6 +14,12 @@ import { getLogger } from "../utils/log.utils";
  * Only handles transcription, not post-processing.
  */
 export class BatchTranscriptionSession implements TranscriptionSession {
+  private transcriber?: TranscribeAudioRepoOutput;
+
+  constructor(transcriber?: TranscribeAudioRepoOutput) {
+    this.transcriber = transcriber;
+  }
+
   async onRecordingStart(_sampleRate: number): Promise<void> {
     // No-op for batch transcription - we process after recording stops
   }
@@ -47,6 +54,7 @@ export class BatchTranscriptionSession implements TranscriptionSession {
           transcribeAudio({
             samples: payloadSamples,
             sampleRate: rate,
+            transcriber: this.transcriber,
           }),
         retries: 2,
         delay: 2_000,

@@ -1,3 +1,4 @@
+import { getLogger } from "./log.utils";
 import { getStringSimilarity } from "./string.utils";
 
 /** Below this chars-per-second rate a transcript is suspiciously short for the clip. */
@@ -19,6 +20,23 @@ export const isSuspiciouslyShortTranscript = (
     return false;
   }
   return transcriptCharCount / clipDurationSec < SUSPICIOUS_CHARS_PER_SECOND;
+};
+
+export const INCOMPLETE_TRANSCRIPT_WARNING =
+  "The transcript looks much shorter than the recording — it may be incomplete.";
+
+export const getIncompleteTranscriptWarnings = (
+  transcript: string,
+  clipDurationSec: number,
+): string[] => {
+  if (!isSuspiciouslyShortTranscript(transcript.length, clipDurationSec)) {
+    return [];
+  }
+  const charsPerSecond = transcript.length / clipDurationSec;
+  getLogger().warning(
+    `Transcript suspiciously short for clip: ${transcript.length} chars over ${clipDurationSec.toFixed(1)}s (${charsPerSecond.toFixed(2)} chars/s) — the model may have ignored part of the audio`,
+  );
+  return [INCOMPLETE_TRANSCRIPT_WARNING];
 };
 
 /**
