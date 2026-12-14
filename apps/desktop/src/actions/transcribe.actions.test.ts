@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { INCOMPLETE_TRANSCRIPT_WARNING } from "../utils/transcribe.utils";
 import { storeTranscription, transcribeAudio } from "./transcribe.actions";
 
 const {
@@ -205,5 +206,42 @@ describe("transcribeAudio speech gate", () => {
     expect(invokeMock).not.toHaveBeenCalled();
     expect(providerTranscribeMock).not.toHaveBeenCalled();
     expect(result.rawTranscript).toBe("");
+  });
+});
+
+describe("transcribeAudio length check", () => {
+  const sampleRate = 16_000;
+  const tenSeconds = Float32Array.from(
+    { length: sampleRate * 10 },
+    (_, index) => 0.01 * Math.sin(index / 10),
+  );
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    getAppStateMock.mockReturnValue({
+      settings: { aiTranscription: { modelSize: null } },
+    });
+    invokeMock.mockResolvedValue([0.9, 0.9, 0.9, 0.9]);
+    providerTranscribeMock.mockResolvedValue({
+      text: "So here are five words.",
+      metadata: {},
+    });
+  });
+
+  it("flags a clip whose transcript is too short to be complete", async () => {
+    const result = await transcribeAudio({ samples: tenSeconds, sampleRate });
+
+    expect(result.warnings).toEqual([INCOMPLETE_TRANSCRIPT_WARNING]);
+  });
+
+  it("leaves the length of part of a longer clip to the caller", async () => {
+    const result = await transcribeAudio({
+      samples: tenSeconds,
+      sampleRate,
+      partOfLongerClip: true,
+    });
+
+    expect(result.rawTranscript).toBe("So here are five words.");
+    expect(result.warnings).toEqual([]);
   });
 });

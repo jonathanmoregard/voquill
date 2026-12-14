@@ -47,8 +47,8 @@ import {
 } from "../utils/prompt.utils";
 import { getToneById, getToneConfig } from "../utils/tone.utils";
 import {
+  getIncompleteTranscriptWarnings,
   isHallucinatedTranscript,
-  isSuspiciouslyShortTranscript,
 } from "../utils/transcribe.utils";
 import {
   getMyEffectiveUserId,
@@ -102,6 +102,8 @@ export type TranscribeAudioInput = {
   samples: AudioSamples;
   sampleRate: number;
   dictationLanguage?: string;
+  /** The caller judges the joined transcript's length against the whole clip. */
+  partOfLongerClip?: boolean;
 };
 
 export type TranscribeAudioMetadata = {
@@ -153,6 +155,7 @@ export const transcribeAudio = async ({
   samples,
   sampleRate,
   dictationLanguage: dictationLanguageOverride,
+  partOfLongerClip = false,
 }: TranscribeAudioInput): Promise<TranscribeAudioResult> => {
   const state = getAppState();
 
@@ -236,14 +239,12 @@ export const transcribeAudio = async ({
     `Transcription complete in ${Math.round(transcribeDuration)}ms (${rawTranscript.length} chars, mode=${transcribeOutput.metadata?.transcriptionMode ?? "unknown"})`,
   );
 
-  const clipDurationSec = (samples?.length ?? 0) / sampleRate;
-  if (isSuspiciouslyShortTranscript(rawTranscript.length, clipDurationSec)) {
-    const charsPerSecond = rawTranscript.length / clipDurationSec;
-    getLogger().warning(
-      `Transcript suspiciously short for clip: ${rawTranscript.length} chars over ${clipDurationSec.toFixed(1)}s (${charsPerSecond.toFixed(2)} chars/s) — the model may have ignored part of the audio`,
-    );
+  if (!partOfLongerClip) {
     warnings.push(
-      "The transcript looks much shorter than the recording — it may be incomplete.",
+      ...getIncompleteTranscriptWarnings(
+        rawTranscript,
+        (samples?.length ?? 0) / sampleRate,
+      ),
     );
   }
 
