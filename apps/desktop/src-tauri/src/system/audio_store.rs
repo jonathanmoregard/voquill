@@ -70,7 +70,8 @@ fn delete_unreferenced_in(
     let mut deleted = 0;
     for entry in entries {
         let entry = entry?;
-        if referenced.contains(&entry.file_name()) || !entry.file_type()?.is_file() {
+        let is_clip = Path::new(&entry.file_name()).extension() == Some("wav".as_ref());
+        if !is_clip || referenced.contains(&entry.file_name()) || !entry.file_type()?.is_file() {
             continue;
         }
         if let Some(cutoff) = written_before {
@@ -328,6 +329,17 @@ mod tests {
 
     fn names(files: &[&str]) -> HashSet<OsString> {
         files.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn leaves_files_that_are_not_clips() {
+        let dir = dir_with("foreign", &["notes.txt", "photo.jpg"]);
+
+        let deleted = delete_unreferenced_in(&dir, &HashSet::new(), None).unwrap();
+
+        assert_eq!(deleted, 0);
+        assert!(dir.join("notes.txt").exists());
+        assert!(dir.join("photo.jpg").exists());
     }
 
     #[test]
