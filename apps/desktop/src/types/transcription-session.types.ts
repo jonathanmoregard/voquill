@@ -24,6 +24,12 @@ export type TranscriptionSessionFinalizeOptions = {
 export type InterimResultCallback = (segment: string) => void;
 
 export interface TranscriptionSession {
+  /**
+   * Runs before the recorder starts. The recorder emits audio while
+   * start_recording is still running, and Tauri drops events nobody listens
+   * to, so a session that needs every chunk subscribes here.
+   */
+  onBeforeRecordingStart?(): Promise<void>;
   onRecordingStart(sampleRate: number): Promise<void>;
   finalize(
     audio: StopRecordingResponse,
