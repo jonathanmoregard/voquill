@@ -134,6 +134,10 @@ pub fn build() -> tauri::Builder<tauri::Wry> {
             // Purge old log files, keeping the latest 10
             crate::system::diagnostics::purge_old_logs(app.handle());
 
+            if let Err(err) = crate::system::audio_store::sweep_cleared_audio(app.handle()) {
+                log::warn!("Failed to delete audio left by an interrupted clear: {err}");
+            }
+
             // Write startup diagnostics for debugging
             crate::system::diagnostics::write_startup_diagnostics(app.handle());
 

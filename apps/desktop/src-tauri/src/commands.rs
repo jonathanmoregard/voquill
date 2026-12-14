@@ -1136,11 +1136,26 @@ pub async fn clear_local_data(
     app: AppHandle,
     database: State<'_, crate::state::OptionKeyDatabase>,
 ) -> Result<(), String> {
-    crate::system::audio_store::delete_all_audio(&app).map_err(|err| err.to_string())?;
-
     let pool = database.pool();
-    let mut transaction = pool.begin().await.map_err(|err| err.to_string())?;
+    let staged_audio =
+        crate::system::audio_store::stage_audio_removal(&app).map_err(|err| err.to_string())?;
 
+    if let Err(err) = clear_local_tables(&pool).await {
+        if let Err(restore_err) = staged_audio.restore() {
+            log::error!("Failed to restore audio after a failed clear: {restore_err}");
+        }
+        return Err(err.to_string());
+    }
+    staged_audio.finish();
+
+    if let Err(err) = sqlx::query("VACUUM").execute(&pool).await {
+        log::warn!("VACUUM failed after clearing local data: {err}");
+    }
+
+    Ok(())
+}
+
+async fn clear_local_tables(pool: &sqlx::SqlitePool) -> Result<(), sqlx::Error> {
     const TABLES_TO_CLEAR: [&str; 8] = [
         "chat_messages",
         "conversations",
@@ -1152,21 +1167,13 @@ pub async fn clear_local_data(
         "user_preferences",
     ];
 
+    let mut transaction = pool.begin().await?;
     for table in TABLES_TO_CLEAR {
-        let statement = format!("DELETE FROM {table}");
-        sqlx::query(&statement)
+        sqlx::query(&format!("DELETE FROM {table}"))
             .execute(&mut *transaction)
-            .await
-            .map_err(|err| err.to_string())?;
+            .await?;
     }
-
-    transaction.commit().await.map_err(|err| err.to_string())?;
-
-    if let Err(err) = sqlx::query("VACUUM").execute(&pool).await {
-        log::warn!("VACUUM failed after clearing local data: {err}");
-    }
-
-    Ok(())
+    transaction.commit().await
 }
 
 #[tauri::command]
