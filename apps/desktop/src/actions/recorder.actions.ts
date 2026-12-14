@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { Nullable } from "@voquill/types";
+import { getAppState } from "../store";
 import type { BaseStrategy } from "../strategies/base.strategy";
 import type {
   StopRecordingResponse,
@@ -24,8 +25,44 @@ const enqueueRecorderOp = <T>(op: () => Promise<T>): Promise<T> => {
   return result;
 };
 
+let preDictationVolume: number | null = null;
+let lastDim: Promise<void> = Promise.resolve();
+
+const dimSystemVolume = async () => {
+  const dimLevel = getAppState().userPrefs?.dictationAudioDim ?? 1.0;
+  if (dimLevel >= 1.0 || preDictationVolume !== null) return;
+
+  try {
+    const currentVolume = await invoke<number>("get_system_volume");
+    preDictationVolume = currentVolume;
+    await invoke("set_system_volume", { volume: currentVolume * dimLevel });
+  } catch (e) {
+    getLogger().verbose(`Failed to dim system volume: ${e}`);
+  }
+};
+
+const restoreSystemVolume = async () => {
+  await lastDim;
+  const savedVolume = preDictationVolume;
+  preDictationVolume = null;
+  if (savedVolume === null) return;
+
+  try {
+    await invoke("set_system_volume", { volume: savedVolume });
+  } catch (e) {
+    getLogger().verbose(`Failed to restore system volume: ${e}`);
+  }
+};
+
 export const stopRecorder = () =>
-  enqueueRecorderOp(() => invoke<StopRecordingResponse>("stop_recording"));
+  enqueueRecorderOp(async () => {
+    const restored = restoreSystemVolume();
+    try {
+      return await invoke<StopRecordingResponse>("stop_recording");
+    } finally {
+      await restored;
+    }
+  });
 
 export type StartRecordingAttemptInput = {
   session: TranscriptionSession;
@@ -62,6 +99,7 @@ export const startRecordingAttempt = async ({
       { args: { preferredMicrophone } },
     );
     getLogger().verbose(`Recording started (sampleRate=${sampleRate})`);
+    lastDim = lastDim.then(dimSystemVolume);
     return sampleRate;
   });
 

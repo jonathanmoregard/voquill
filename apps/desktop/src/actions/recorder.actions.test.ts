@@ -3,9 +3,16 @@ import type { BaseStrategy } from "../strategies/base.strategy";
 import type { TranscriptionSession } from "../types/transcription-session.types";
 import { startRecordingAttempt, stopRecorder } from "./recorder.actions";
 
-const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
+const { invokeMock, prefs } = vi.hoisted(() => ({
+  invokeMock: vi.fn(),
+  prefs: { dictationAudioDim: 1.0 },
+}));
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeMock }));
+
+vi.mock("../store", () => ({
+  getAppState: () => ({ userPrefs: prefs }),
+}));
 
 vi.mock("../utils/log.utils", () => ({
   getLogger: () => ({ info: vi.fn(), verbose: vi.fn() }),
@@ -81,6 +88,7 @@ const cancel = (sessionRef: Attempt["sessionRef"]) => {
 describe("startRecordingAttempt", () => {
   beforeEach(() => {
     vi.resetAllMocks();
+    prefs.dictationAudioDim = 1.0;
     invokeMock.mockResolvedValue({ sampleRate: SAMPLE_RATE });
   });
 
@@ -250,4 +258,163 @@ describe("startRecordingAttempt", () => {
       expect(commands()).toEqual(["start_recording", "stop_recording"]);
     },
   );
+});
+
+describe("dictation audio dim", () => {
+  const ORIGINAL_VOLUME = 0.8;
+  const DIM_LEVEL = 0.5;
+  const DIMMED_VOLUME = ORIGINAL_VOLUME * DIM_LEVEL;
+
+  let systemVolume: number;
+  let heldVolumeRead: Promise<void> | null;
+
+  const holdNextVolumeRead = () => {
+    const read = deferred();
+    heldVolumeRead = read.promise;
+    return read;
+  };
+
+  const volumeWrites = () =>
+    invokeMock.mock.calls
+      .filter(([command]) => command === "set_system_volume")
+      .map(([, args]) => (args as { volume: number }).volume);
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    prefs.dictationAudioDim = DIM_LEVEL;
+    systemVolume = ORIGINAL_VOLUME;
+    heldVolumeRead = null;
+    invokeMock.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === "get_system_volume") {
+        const held = heldVolumeRead;
+        heldVolumeRead = null;
+        await held;
+        return systemVolume;
+      }
+      if (command === "set_system_volume") {
+        systemVolume = (args as { volume: number }).volume;
+        return undefined;
+      }
+      return { sampleRate: SAMPLE_RATE };
+    });
+  });
+
+  it("restores the original volume when stopped while the dim reads the volume", async () => {
+    const read = holdNextVolumeRead();
+    const sessionRef: Attempt["sessionRef"] = { current: null };
+    const attempt = press(sessionRef);
+    await vi.waitFor(() => expect(commands()).toContain("get_system_volume"));
+
+    const stopped = cancel(sessionRef);
+    await settle();
+    read.resolve();
+
+    await attempt.started;
+    await stopped;
+    expect(volumeWrites()).toEqual([DIMMED_VOLUME, ORIGINAL_VOLUME]);
+    expect(systemVolume).toBe(ORIGINAL_VOLUME);
+  });
+
+  it("restores the original volume when the stop is queued while the recorder starts", async () => {
+    const starting = deferred<{ sampleRate: number }>();
+    const attempt = press(undefined, () =>
+      invokeMock.mockImplementationOnce(() => starting.promise),
+    );
+    await vi.waitFor(() => expect(commands()).toEqual(["start_recording"]));
+
+    const stopped = stopRecorder();
+    starting.resolve({ sampleRate: SAMPLE_RATE });
+
+    await attempt.started;
+    await stopped;
+    expect(volumeWrites()).toEqual([DIMMED_VOLUME, ORIGINAL_VOLUME]);
+    expect(systemVolume).toBe(ORIGINAL_VOLUME);
+  });
+
+  it("starts the session without waiting for the dim", async () => {
+    const read = holdNextVolumeRead();
+    const attempt = press();
+
+    await attempt.started;
+    expect(attempt.session.onRecordingStart).toHaveBeenCalledWith(SAMPLE_RATE);
+
+    const stopped = stopRecorder();
+    read.resolve();
+    await stopped;
+    expect(volumeWrites()).toEqual([DIMMED_VOLUME, ORIGINAL_VOLUME]);
+  });
+
+  it("finishes the restore before the next command when the stop fails", async () => {
+    await press().started;
+    const restoring = deferred();
+    const fallback = invokeMock.getMockImplementation();
+    invokeMock.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === "stop_recording") throw new Error("stop failed");
+      if (command === "set_system_volume") await restoring.promise;
+      return fallback?.(command, args);
+    });
+
+    const commandsBefore = commands().length;
+    const stopped = stopRecorder();
+    const next = press();
+    await settle();
+    expect(commands().slice(commandsBefore).sort()).toEqual([
+      "set_system_volume",
+      "stop_recording",
+    ]);
+
+    restoring.resolve();
+    await expect(stopped).rejects.toThrow("stop failed");
+    await next.started;
+    expect(systemVolume).toBe(DIMMED_VOLUME);
+    expect(volumeWrites()).toEqual([
+      DIMMED_VOLUME,
+      ORIGINAL_VOLUME,
+      DIMMED_VOLUME,
+    ]);
+
+    invokeMock.mockImplementation(fallback ?? (async () => undefined));
+    await stopRecorder();
+    expect(systemVolume).toBe(ORIGINAL_VOLUME);
+  });
+
+  it("dims a re-press from the original volume after a cancel", async () => {
+    const read = holdNextVolumeRead();
+    const sessionRef: Attempt["sessionRef"] = { current: null };
+    const first = press(sessionRef);
+    await vi.waitFor(() => expect(commands()).toContain("get_system_volume"));
+    const stopped = cancel(sessionRef);
+    const second = press(sessionRef);
+    read.resolve();
+
+    await first.started;
+    await stopped;
+    await second.started;
+    expect(systemVolume).toBe(DIMMED_VOLUME);
+    await stopRecorder();
+    expect(volumeWrites()).toEqual([
+      DIMMED_VOLUME,
+      ORIGINAL_VOLUME,
+      DIMMED_VOLUME,
+      ORIGINAL_VOLUME,
+    ]);
+  });
+
+  it("keeps the first saved volume when a second start runs without a stop between", async () => {
+    const sessionRef: Attempt["sessionRef"] = { current: null };
+    await press(sessionRef).started;
+    await press(sessionRef).started;
+    expect(systemVolume).toBe(DIMMED_VOLUME);
+
+    await stopRecorder();
+    expect(systemVolume).toBe(ORIGINAL_VOLUME);
+  });
+
+  it("restores the volume when the recorder is stopped on its own", async () => {
+    await press().started;
+    expect(systemVolume).toBe(DIMMED_VOLUME);
+
+    await stopRecorder();
+    expect(systemVolume).toBe(ORIGINAL_VOLUME);
+  });
 });
