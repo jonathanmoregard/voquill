@@ -293,6 +293,17 @@ describe("findSegmentCut", () => {
     expect(findSegmentCut(probabilities, VAD_SAMPLE_RATE)).toBeNull();
   });
 
+  it("counts audio before the analysed window towards the segment minimum", () => {
+    const probabilities = [...speech(10), ...silence(PAUSE_FRAMES)];
+
+    expect(
+      findSegmentCut(probabilities, VAD_SAMPLE_RATE, SEGMENT_MIN_MS - 10),
+    ).toBeNull();
+    expect(findSegmentCut(probabilities, VAD_SAMPLE_RATE, 10 * FRAME_MS)).toBe(
+      atFrame(10 + Math.floor(PAUSE_FRAMES / 2)),
+    );
+  });
+
   it("returns the cut as a sample offset at the recorded rate", () => {
     const probabilities = [...speech(MIN_FRAMES), ...silence(PAUSE_FRAMES)];
     const cutFrame = MIN_FRAMES + Math.floor(PAUSE_FRAMES / 2);
