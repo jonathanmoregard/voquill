@@ -183,6 +183,19 @@ describe("transcribeAudio speech gate", () => {
     expect(result.rawTranscript).toBe("");
   });
 
+  it("skips the provider for a silent piece of a longer clip", async () => {
+    invokeMock.mockResolvedValueOnce([0.01, 0.02, 0.05, 0.01]);
+
+    const result = await transcribeAudio({
+      samples,
+      sampleRate,
+      partOfLongerClip: true,
+    });
+
+    expect(providerTranscribeMock).not.toHaveBeenCalled();
+    expect(result.rawTranscript).toBe("");
+  });
+
   it("sends the original audio to the provider when the VAD finds speech", async () => {
     invokeMock.mockResolvedValueOnce([0.01, 0.8, 0.9, 0.95, 0.9, 0.02]);
 

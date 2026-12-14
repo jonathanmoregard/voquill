@@ -15,7 +15,10 @@ import {
 } from "../../actions/chat.actions";
 import { finalizeTranscriptionSession } from "../../actions/finalize-transcription.actions";
 import { refreshMember } from "../../actions/member.actions";
-import { startRecordingAttempt } from "../../actions/start-recording.actions";
+import {
+  startRecordingAttempt,
+  stopRecorder,
+} from "../../actions/recorder.actions";
 import { dismissToast, showToast } from "../../actions/toast.actions";
 import {
   switchWritingStyleBackward,
@@ -256,7 +259,7 @@ export const DictationSideEffects = () => {
       hardResetHotkeyState();
       restoreSystemVolume();
       invoke<void>("set_phase", { phase: "idle" });
-      invoke("stop_recording").catch((e) =>
+      stopRecorder().catch((e) =>
         getLogger().verbose(`stop_recording failed during abort: ${e}`),
       );
 
@@ -303,7 +306,7 @@ export const DictationSideEffects = () => {
           getLogger().verbose("Invoking stop_recording and fetching a11y info");
           const [, outAudio, outA11yInfo, outAppTarget] = await Promise.all([
             strategyRef.current?.setPhase("loading"),
-            invoke<StopRecordingResponse>("stop_recording"),
+            stopRecorder(),
             invoke<TextFieldInfo>("get_text_field_info").catch((error) => {
               getLogger().verbose(`Failed to get text field info: ${error}`);
               return null;
@@ -592,21 +595,22 @@ export const DictationSideEffects = () => {
 
         sessionRef.current = session;
         strategyRef.current = strategy;
-        const outcome = await startRecordingAttempt({
-          session,
-          strategy,
-          preferredMicrophone,
-          sessionRef,
-        });
-        if (outcome === "orphaned") {
-          abortRecording();
-        }
-        if (outcome !== "started") {
+        const [, sampleRate] = await Promise.all([
+          strategy.setPhase("recording"),
+          startRecordingAttempt({
+            session,
+            strategy,
+            preferredMicrophone,
+            sessionRef,
+          }),
+        ]);
+        if (sampleRate === null) {
           return;
         }
 
         startRecordingTimers();
         dimSystemVolume();
+        await session.onRecordingStart(sampleRate);
       } catch (error) {
         getLogger().error(`Failed to start recording: ${error}`);
 
@@ -618,11 +622,6 @@ export const DictationSideEffects = () => {
 
         hardResetHotkeyState();
         clearRecordingTimers();
-        invoke("stop_recording").catch((e) =>
-          getLogger().verbose(
-            `stop_recording failed during error handling: ${e}`,
-          ),
-        );
 
         showToast({
           message: intl.formatMessage({
@@ -789,7 +788,7 @@ export const DictationSideEffects = () => {
     clearRecordingTimers();
     hardResetHotkeyState();
     invoke<void>("set_phase", { phase: "idle" }).catch(console.error);
-    invoke("stop_recording").catch((e) =>
+    stopRecorder().catch((e) =>
       getLogger().verbose(
         `stop_recording failed during type mode switch: ${e}`,
       ),
