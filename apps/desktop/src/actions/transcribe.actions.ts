@@ -120,8 +120,6 @@ export type TranscribeAudioMetadata = {
 
 export type TranscribeAudioResult = {
   rawTranscript: string;
-  /** The model returned text that the hallucination guard threw away. */
-  discardedModelOutput: boolean;
   warnings: string[];
   metadata: TranscribeAudioMetadata;
 };
@@ -172,12 +170,7 @@ export const transcribeAudio = async ({
     getLogger().warning(
       "Skipping transcription: capture device produced no signal (every sample zero)",
     );
-    return {
-      rawTranscript: "",
-      discardedModelOutput: false,
-      warnings: [],
-      metadata,
-    };
+    return { rawTranscript: "", warnings: [], metadata };
   }
 
   try {
@@ -186,12 +179,7 @@ export const transcribeAudio = async ({
       getLogger().info(
         `Skipping transcription: no speech in clip (${speech.speechFrames} frames at speech probability >= ${VAD_SPEECH_PROBABILITY}, need ${VAD_MIN_SPEECH_FRAMES}; max probability ${speech.maxProbability.toFixed(2)})`,
       );
-      return {
-        rawTranscript: "",
-        discardedModelOutput: false,
-        warnings: [],
-        metadata,
-      };
+      return { rawTranscript: "", warnings: [], metadata };
     }
   } catch (error) {
     getLogger().warning(
@@ -235,20 +223,15 @@ export const transcribeAudio = async ({
     language: whisperLanguage,
   });
   const transcribeDuration = performance.now() - transcribeStart;
-  const modelOutput = transcribeOutput.text.trim();
+  const rawTranscript = transcribeOutput.text.trim();
 
   // Backstop for what survives the speech gate: quiet-but-real audio can still
   // come back as the glossary the model was primed with rather than as speech.
-  const rawTranscript = isHallucinatedTranscript(
-    modelOutput,
-    transcriptionPrompt,
-  )
-    ? ""
-    : modelOutput;
-  const discardedModelOutput = Boolean(modelOutput) && !rawTranscript;
-  if (discardedModelOutput) {
-    getLogger().warning(
-      `Discarded transcript echoing the transcription prompt (${modelOutput.length} chars)`,
+  // The clip passed the speech gate, so it fails rather than reads as silence
+  // and its audio is kept for a retry.
+  if (isHallucinatedTranscript(rawTranscript, transcriptionPrompt)) {
+    throw new Error(
+      `Discarded a ${rawTranscript.length}-char transcript echoing the transcription prompt`,
     );
   }
 
@@ -282,7 +265,6 @@ export const transcribeAudio = async ({
 
   return {
     rawTranscript,
-    discardedModelOutput,
     warnings: dedup(warnings),
     metadata,
   };

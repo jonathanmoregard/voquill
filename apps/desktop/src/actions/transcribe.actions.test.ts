@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { BatchTranscriptionSession } from "../sessions/batch-transcription-session";
 import { INCOMPLETE_TRANSCRIPT_WARNING } from "../utils/transcribe.utils";
 import { storeTranscription, transcribeAudio } from "./transcribe.actions";
 
@@ -70,6 +71,10 @@ vi.mock("../utils/user.utils", () => ({
 vi.mock("../utils/prompt.utils", () => ({
   buildLocalizedTranscriptionPrompt: () => buildPromptMock() ?? "",
   collectDictionaryEntries: () => [],
+}));
+
+vi.mock("./toast.actions", () => ({
+  showToast: vi.fn(),
 }));
 
 vi.mock("./app.actions", () => ({
@@ -251,6 +256,10 @@ describe("transcribeAudio length check", () => {
 });
 
 describe("transcribeAudio backend and hallucination guard", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   const sampleRate = 16_000;
   const samples = Float32Array.from(
     { length: sampleRate },
@@ -289,33 +298,51 @@ describe("transcribeAudio backend and hallucination guard", () => {
     expect(result.metadata.transcriptionApiKeyId).toBe("bound-key");
   });
 
-  it("reports a transcript discarded as a prompt echo apart from silence", async () => {
+  it("rejects a transcript that echoes the prompt but not a clip without speech", async () => {
     providerTranscribeMock.mockResolvedValue({
       text: glossaryEcho,
       metadata: {},
     });
 
-    const echo = await transcribeAudio({ samples, sampleRate });
+    const echo = transcribeAudio({ samples, sampleRate });
+    await expect(echo).rejects.toThrow("echoing the transcription prompt");
     invokeMock.mockResolvedValueOnce([0.01, 0.02]);
     const silent = await transcribeAudio({ samples, sampleRate });
 
-    expect(echo.rawTranscript).toBe("");
-    expect(echo.discardedModelOutput).toBe(true);
     expect(silent.rawTranscript).toBe("");
-    expect(silent.discardedModelOutput).toBe(false);
   });
 
-  it("keeps the text of a discarded transcript out of the log", async () => {
+  it("fails a whole clip whose transcript echoes the prompt, so its audio is kept", async () => {
+    vi.useFakeTimers();
     providerTranscribeMock.mockResolvedValue({
       text: glossaryEcho,
       metadata: {},
     });
 
-    await transcribeAudio({ samples, sampleRate });
+    const finalized = new BatchTranscriptionSession().finalize({
+      samples,
+      sampleRate,
+    });
+    await vi.advanceTimersByTimeAsync(2_000);
+    const result = await finalized;
+
+    expect(result.rawTranscript).toBeNull();
+  });
+
+  it("keeps the text of a discarded transcript out of the error and the log", async () => {
+    providerTranscribeMock.mockResolvedValue({
+      text: glossaryEcho,
+      metadata: {},
+    });
+
+    const error = await transcribeAudio({ samples, sampleRate }).catch(
+      (reason: unknown) => reason,
+    );
 
     const logged = [...warningMock.mock.calls, ...logMock.mock.calls].map(
       (args) => args.map(String).join(" "),
     );
+    expect(String(error)).not.toContain(glossaryEcho);
     expect(logged.some((line) => line.includes(glossaryEcho))).toBe(false);
   });
 });

@@ -40,27 +40,12 @@ const VAD_INTERVAL_MS = 1_000;
  */
 const VAD_OVERLAP_MS = 2 * SEGMENT_PAUSE_MS;
 
-/**
- * Transcribes part of the clip. A piece whose text was discarded as a
- * hallucination may still have held speech, so it fails like any other
- * unusable piece and the whole clip is transcribed instead.
- */
-const transcribePiece = async (
+const transcribePiece = (
   samples: Float32Array,
   sampleRate: number,
   transcriber: TranscribeAudioRepoOutput,
-): Promise<TranscribeAudioResult> => {
-  const result = await transcribeAudio({
-    samples,
-    sampleRate,
-    partOfLongerClip: true,
-    transcriber,
-  });
-  if (result.discardedModelOutput) {
-    throw new Error("its transcript was discarded as a hallucination");
-  }
-  return result;
-};
+): Promise<TranscribeAudioResult> =>
+  transcribeAudio({ samples, sampleRate, partOfLongerClip: true, transcriber });
 
 /**
  * Audio streamed in while the user holds the hotkey. Whenever no segment is

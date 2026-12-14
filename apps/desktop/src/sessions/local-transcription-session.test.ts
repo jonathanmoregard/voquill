@@ -81,15 +81,9 @@ const splittable = (framesAfterPause = 10) => [
 
 const transcribed = (text: string): TranscribeAudioResult => ({
   rawTranscript: text,
-  discardedModelOutput: false,
   warnings: [],
   metadata: { modelSize: "base", transcriptionMode: "local" },
 });
-
-const discarded: TranscribeAudioResult = {
-  ...transcribed(""),
-  discardedModelOutput: true,
-};
 
 const deferred = <T>() => {
   let resolve!: (value: T) => void;
@@ -499,37 +493,6 @@ describe("LocalTranscriptionSession", () => {
     expect(
       transcribeAudioMock.mock.calls.map(([input]) => input.transcriber),
     ).toEqual([localBackend, localBackend, localBackend]);
-  });
-
-  it("transcribes the whole clip when a segment's transcript was discarded", async () => {
-    transcribeAudioMock
-      .mockResolvedValueOnce(discarded)
-      .mockResolvedValueOnce(transcribed("Whole clip."));
-    const session = await startRecording();
-    const audio = splittable();
-    record(audio);
-    await vi.waitFor(() => expect(transcribeAudioMock).toHaveBeenCalledOnce());
-
-    const result = await finalize(session, audio);
-
-    expect(transcribedSamples(1)).toEqual(audio);
-    expect(result.rawTranscript).toBe("Whole clip.");
-  });
-
-  it("transcribes the whole clip when the tail's transcript was discarded", async () => {
-    transcribeAudioMock
-      .mockResolvedValueOnce(transcribed("First part."))
-      .mockResolvedValueOnce(discarded)
-      .mockResolvedValueOnce(transcribed("Whole clip."));
-    const session = await startRecording();
-    const audio = splittable();
-    record(audio);
-    await vi.waitFor(() => expect(transcribeAudioMock).toHaveBeenCalledOnce());
-
-    const result = await finalize(session, audio);
-
-    expect(transcribedSamples(2)).toEqual(audio);
-    expect(result.rawTranscript).toBe("Whole clip.");
   });
 
   it("leaves only the audio after the last pause when one check finds several", async () => {

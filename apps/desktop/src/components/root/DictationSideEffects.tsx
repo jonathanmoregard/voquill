@@ -15,6 +15,7 @@ import {
 } from "../../actions/chat.actions";
 import { finalizeTranscriptionSession } from "../../actions/finalize-transcription.actions";
 import { refreshMember } from "../../actions/member.actions";
+import { startRecordingAttempt } from "../../actions/start-recording.actions";
 import { dismissToast, showToast } from "../../actions/toast.actions";
 import {
   switchWritingStyleBackward,
@@ -97,10 +98,6 @@ import {
   getTranscriptionPrefs,
 } from "../../utils/user.utils";
 import { surfaceMainWindow } from "../../utils/window.utils";
-
-type StartRecordingResponse = {
-  sampleRate: number;
-};
 
 type AbortMessage = {
   title?: string;
@@ -595,24 +592,16 @@ export const DictationSideEffects = () => {
 
         sessionRef.current = session;
         strategyRef.current = strategy;
-        await strategy.onBeforeStart();
-        await session.onBeforeRecordingStart?.();
-
-        getLogger().info(
-          `Starting recording (mic=${preferredMicrophone ?? "default"})`,
-        );
-        const [, startRecordingResult] = await Promise.all([
-          strategy.setPhase("recording"),
-          invoke<StartRecordingResponse>("start_recording", {
-            args: { preferredMicrophone },
-          }),
-        ]);
-
-        const sampleRate = startRecordingResult.sampleRate;
-        getLogger().verbose(`Recording started (sampleRate=${sampleRate})`);
-        await sessionRef.current.onRecordingStart(sampleRate);
-        if (!sessionRef.current || !strategyRef.current) {
+        const outcome = await startRecordingAttempt({
+          session,
+          strategy,
+          preferredMicrophone,
+          sessionRef,
+        });
+        if (outcome === "orphaned") {
           abortRecording();
+        }
+        if (outcome !== "started") {
           return;
         }
 
