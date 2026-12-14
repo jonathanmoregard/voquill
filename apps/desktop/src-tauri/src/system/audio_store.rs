@@ -62,10 +62,15 @@ impl StagedAudioRemoval {
     }
 
     pub fn restore(self) -> io::Result<()> {
-        if self.staged {
-            fs::rename(&self.trash, &self.dir)?;
+        if !self.staged {
+            return Ok(());
         }
-        Ok(())
+        fs::create_dir_all(&self.dir)?;
+        for entry in fs::read_dir(&self.trash)? {
+            let entry = entry?;
+            fs::rename(entry.path(), self.dir.join(entry.file_name()))?;
+        }
+        fs::remove_dir(&self.trash)
     }
 
     pub fn finish(self) {
@@ -345,6 +350,20 @@ mod tests {
         staged.restore().unwrap();
 
         assert!(base.join(AUDIO_DIR_NAME).join("clip.wav").exists());
+        assert!(!base.join(AUDIO_TRASH_DIR_NAME).exists());
+    }
+
+    #[test]
+    fn restore_merges_into_a_dir_recreated_during_the_clear() {
+        let base = base_with_clip("recreated");
+
+        let staged = StagedAudioRemoval::stage(&base).unwrap();
+        fs::create_dir_all(base.join(AUDIO_DIR_NAME)).unwrap();
+        fs::write(base.join(AUDIO_DIR_NAME).join("new.wav"), b"RIFF").unwrap();
+        staged.restore().unwrap();
+
+        assert!(base.join(AUDIO_DIR_NAME).join("clip.wav").exists());
+        assert!(base.join(AUDIO_DIR_NAME).join("new.wav").exists());
         assert!(!base.join(AUDIO_TRASH_DIR_NAME).exists());
     }
 
