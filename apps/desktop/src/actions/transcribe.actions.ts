@@ -563,21 +563,5 @@ export const storeTranscription = async (
     }
   }
 
-  try {
-    const purgedIds = await getTranscriptionRepo().purgeStaleAudio();
-    if (purgedIds.length > 0) {
-      produceAppState((draft) => {
-        for (const purgedId of purgedIds) {
-          const purged = draft.transcriptionById[purgedId];
-          if (purged) {
-            delete purged.audio;
-          }
-        }
-      });
-    }
-  } catch (error) {
-    console.error("Failed to purge stale audio snapshots", error);
-  }
-
   return { transcription: storedTranscription, wordCount: wordsAdded };
 };

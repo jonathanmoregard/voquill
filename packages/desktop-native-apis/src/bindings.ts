@@ -300,14 +300,6 @@ async transcriptionAudioLoad(id: string) : Promise<Result<TranscriptionAudioData
     else return { status: "error", error: e  as any };
 }
 },
-async purgeStaleTranscriptionAudio() : Promise<Result<string[], string>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("purge_stale_transcription_audio") };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
 async exportTranscription(id: string) : Promise<Result<boolean, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("export_transcription", { id }) };

@@ -12,7 +12,6 @@ const {
   logMock,
   produceAppStateMock,
   providerTranscribeMock,
-  purgeStaleAudioMock,
   warningMock,
 } = vi.hoisted(() => ({
   addWordsToCurrentUserMock: vi.fn(),
@@ -23,7 +22,6 @@ const {
   logMock: vi.fn(),
   produceAppStateMock: vi.fn(),
   providerTranscribeMock: vi.fn(),
-  purgeStaleAudioMock: vi.fn(),
   warningMock: vi.fn(),
 }));
 
@@ -40,7 +38,6 @@ vi.mock("../repos", () => ({
   }),
   getTranscriptionRepo: () => ({
     createTranscription: createTranscriptionMock,
-    purgeStaleAudio: purgeStaleAudioMock,
   }),
 }));
 
@@ -122,7 +119,6 @@ describe("storeTranscription", () => {
     createTranscriptionMock.mockImplementation(async (transcription) =>
       Promise.resolve(transcription),
     );
-    purgeStaleAudioMock.mockResolvedValue([]);
     addWordsToCurrentUserMock.mockResolvedValue(undefined);
   });
 
