@@ -66,8 +66,8 @@ impl StagedAudioRemoval {
             return Ok(());
         }
         fs::create_dir_all(&self.dir)?;
-        for entry in fs::read_dir(&self.trash)? {
-            let entry = entry?;
+        let entries = fs::read_dir(&self.trash)?.collect::<io::Result<Vec<_>>>()?;
+        for entry in entries {
             fs::rename(entry.path(), self.dir.join(entry.file_name()))?;
         }
         fs::remove_dir(&self.trash)
