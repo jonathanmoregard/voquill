@@ -152,6 +152,24 @@ pub fn build() -> tauri::Builder<tauri::Wry> {
             .map_err(|err| -> Box<dyn std::error::Error> { Box::new(err) })?;
 
             app.manage(crate::state::OptionKeyDatabase::new(pool.clone()));
+
+            {
+                let app_handle = app.handle().clone();
+                let pool = pool.clone();
+                let started_at = std::time::SystemTime::now();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(err) = crate::commands::delete_unreferenced_audio(
+                        &app_handle,
+                        &pool,
+                        Some(started_at),
+                    )
+                    .await
+                    {
+                        log::warn!("Failed to delete unreferenced audio at startup: {err}");
+                    }
+                });
+            }
+
             app.manage(crate::state::GoogleOAuthState::from_env());
             app.manage(crate::state::OverlayState::new());
             app.manage(crate::state::RemoteReceiverState::new());
@@ -253,7 +271,6 @@ pub fn build() -> tauri::Builder<tauri::Wry> {
             crate::commands::transcription_delete,
             crate::commands::transcription_update,
             crate::commands::transcription_audio_load,
-            crate::commands::purge_stale_transcription_audio,
             crate::commands::export_transcription,
             crate::commands::export_diagnostics,
             crate::commands::term_create,

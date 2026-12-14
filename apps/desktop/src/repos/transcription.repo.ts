@@ -120,7 +120,6 @@ export abstract class BaseTranscriptionRepo extends BaseRepo {
     transcription: Transcription,
   ): Promise<Transcription>;
   abstract loadTranscriptionAudio(id: string): Promise<TranscriptionAudioData>;
-  abstract purgeStaleAudio(): Promise<string[]>;
 }
 
 export class LocalTranscriptionRepo extends BaseTranscriptionRepo {
@@ -163,12 +162,5 @@ export class LocalTranscriptionRepo extends BaseTranscriptionRepo {
 
   async loadTranscriptionAudio(id: string): Promise<TranscriptionAudioData> {
     return invoke<TranscriptionAudioData>("transcription_audio_load", { id });
-  }
-
-  async purgeStaleAudio(): Promise<string[]> {
-    const purged = await invoke<string[] | undefined>(
-      "purge_stale_transcription_audio",
-    );
-    return Array.isArray(purged) ? purged : [];
   }
 }

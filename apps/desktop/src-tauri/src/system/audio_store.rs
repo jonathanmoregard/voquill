@@ -1,6 +1,9 @@
+use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use tauri::Manager;
 
@@ -27,14 +30,62 @@ fn sanitize_id(id: &str) -> String {
     sanitized
 }
 
-pub fn audio_dir(app: &tauri::AppHandle) -> io::Result<PathBuf> {
-    let mut path = app
-        .path()
+fn app_data_dir(app: &tauri::AppHandle) -> io::Result<PathBuf> {
+    app.path()
         .app_data_dir()
-        .map_err(|err| io::Error::other(err.to_string()))?;
-    path.push(AUDIO_DIR_NAME);
+        .map_err(|err| io::Error::other(err.to_string()))
+}
+
+pub fn audio_dir(app: &tauri::AppHandle) -> io::Result<PathBuf> {
+    let path = app_data_dir(app)?.join(AUDIO_DIR_NAME);
     fs::create_dir_all(&path)?;
     Ok(path)
+}
+
+/// Deletes saved clips that no transcription references. Clips written at or
+/// after `written_before` are kept: their row may not be inserted yet.
+pub fn delete_unreferenced_audio(
+    app: &tauri::AppHandle,
+    referenced: &HashSet<OsString>,
+    written_before: Option<SystemTime>,
+) -> io::Result<usize> {
+    delete_unreferenced_in(
+        &app_data_dir(app)?.join(AUDIO_DIR_NAME),
+        referenced,
+        written_before,
+    )
+}
+
+fn delete_unreferenced_in(
+    dir: &Path,
+    referenced: &HashSet<OsString>,
+    written_before: Option<SystemTime>,
+) -> io::Result<usize> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err),
+    };
+
+    let mut deleted = 0;
+    for entry in entries {
+        let entry = entry?;
+        let is_clip = Path::new(&entry.file_name()).extension() == Some("wav".as_ref());
+        if !is_clip || referenced.contains(&entry.file_name()) || !entry.file_type()?.is_file() {
+            continue;
+        }
+        if let Some(cutoff) = written_before {
+            if entry.metadata()?.modified()? >= cutoff {
+                continue;
+            }
+        }
+        match fs::remove_file(entry.path()) {
+            Ok(()) => deleted += 1,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(deleted)
 }
 
 pub fn audio_path_for(app: &tauri::AppHandle, transcription_id: &str) -> io::Result<PathBuf> {
@@ -259,4 +310,68 @@ pub fn load_audio_samples(path: &Path) -> io::Result<(Vec<f32>, u32)> {
     }
 
     Ok((samples, spec.sample_rate))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn dir_with(name: &str, files: &[&str]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("voquill-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for file in files {
+            fs::write(dir.join(file), b"RIFF").unwrap();
+        }
+        dir
+    }
+
+    fn names(files: &[&str]) -> HashSet<OsString> {
+        files.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn leaves_files_that_are_not_clips() {
+        let dir = dir_with("foreign", &["notes.txt", "photo.jpg"]);
+
+        let deleted = delete_unreferenced_in(&dir, &HashSet::new(), None).unwrap();
+
+        assert_eq!(deleted, 0);
+        assert!(dir.join("notes.txt").exists());
+        assert!(dir.join("photo.jpg").exists());
+    }
+
+    #[test]
+    fn deletes_only_clips_no_transcription_references() {
+        let dir = dir_with("unreferenced", &["kept.wav", "orphan.wav"]);
+
+        let deleted = delete_unreferenced_in(&dir, &names(&["kept.wav"]), None).unwrap();
+
+        assert_eq!(deleted, 1);
+        assert!(dir.join("kept.wav").exists());
+        assert!(!dir.join("orphan.wav").exists());
+    }
+
+    #[test]
+    fn keeps_clips_written_since_the_cutoff() {
+        let cutoff = SystemTime::now() - Duration::from_secs(60);
+        let dir = dir_with("cutoff", &["saving.wav"]);
+
+        let deleted = delete_unreferenced_in(&dir, &HashSet::new(), Some(cutoff)).unwrap();
+
+        assert_eq!(deleted, 0);
+        assert!(dir.join("saving.wav").exists());
+    }
+
+    #[test]
+    fn a_missing_audio_dir_has_nothing_to_delete() {
+        let dir = std::env::temp_dir().join(format!("voquill-missing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            delete_unreferenced_in(&dir, &HashSet::new(), None).unwrap(),
+            0
+        );
+    }
 }
