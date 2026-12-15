@@ -1,3 +1,5 @@
+import { AUTO_LANGUAGE } from "./language.utils";
+
 export const buildDeepgramWebSocketUrl = (args: {
   sampleRate: number;
   language?: string;
@@ -10,11 +12,11 @@ export const buildDeepgramWebSocketUrl = (args: {
     smart_format: "true",
     interim_results: "true",
     endpointing: "300",
+    language:
+      args.language && args.language !== AUTO_LANGUAGE
+        ? args.language
+        : "multi",
   });
-
-  if (args.language && args.language !== "auto") {
-    params.set("language", args.language);
-  }
 
   return `wss://api.deepgram.com/v1/listen?${params.toString()}`;
 };
