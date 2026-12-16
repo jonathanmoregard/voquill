@@ -26,14 +26,18 @@ describe("buildDeepgramWebSocketUrl", () => {
     expect(url.searchParams.get("language")).toBe("zh-TW");
   });
 
-  it("omits the language parameter when no language is provided", () => {
-    const url = new URL(
-      buildDeepgramWebSocketUrl({
-        sampleRate: 44100,
-      }),
-    );
+  it.each([undefined, "auto"])(
+    "requests multilingual recognition when the language is %s",
+    (language) => {
+      const url = new URL(
+        buildDeepgramWebSocketUrl({
+          sampleRate: 44100,
+          language,
+        }),
+      );
 
-    expect(url.searchParams.has("language")).toBe(false);
-    expect(url.searchParams.get("sample_rate")).toBe("44100");
-  });
+      expect(url.searchParams.get("language")).toBe("multi");
+      expect(url.searchParams.get("sample_rate")).toBe("44100");
+    },
+  );
 });
